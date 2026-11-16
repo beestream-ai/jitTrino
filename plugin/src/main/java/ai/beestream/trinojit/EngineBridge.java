@@ -24,7 +24,14 @@ final class EngineBridge {
             synchronized (EngineBridge.class) {
                 if (engine == null) {
                     try {
-                        Class<?> type = Class.forName(ENGINE, true, ClassLoader.getSystemClassLoader());
+                        // With plugin.shared-packages naming TornadoVM's packages, the engine ships in
+                        // the plugin and loads here; otherwise it is on the server's class path.
+                        Class<?> type;
+                        try {
+                            type = Class.forName(ENGINE, true, EngineBridge.class.getClassLoader());
+                        } catch (ClassNotFoundException notInPlugin) {
+                            type = Class.forName(ENGINE, true, ClassLoader.getSystemClassLoader());
+                        }
                         engine = (Function<Map<String, Object>, Map<String, Object>>) type.getConstructor().newInstance();
                     } catch (ReflectiveOperationException | LinkageError e) {
                         throw new TrinoException(GENERIC_INTERNAL_ERROR,
