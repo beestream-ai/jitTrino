@@ -37,11 +37,6 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
     @SuppressWarnings("unchecked")
     public Map<String, Object> apply(Map<String, Object> request) {
         String op = (String) request.get("op");
-        if ("scan".equals(op)) {
-            synchronized (LOCK) {
-                return FileScan.scan((String) request.get("file"), (List<int[]>) request.get("columns"), (Long) request.get("chars"));
-            }
-        }
         if (!"aggregate".equals(op) && !"fits".equals(op)) {
             throw new IllegalArgumentException("Unknown op " + op);
         }
