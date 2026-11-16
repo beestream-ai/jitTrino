@@ -65,6 +65,8 @@ import static io.trino.spi.expression.StandardFunctions.SUBTRACT_FUNCTION_NAME;
  */
 final class JitMetadata implements InvocationHandler {
 
+    private static final io.airlift.log.Logger LOG = io.airlift.log.Logger.get(JitMetadata.class);
+
     static final int FACTORS = 4;
     static final int EQ = 0;
     static final int LT = 2;
@@ -387,6 +389,7 @@ final class JitMetadata implements InvocationHandler {
             try {
                 return (Boolean) EngineBridge.engine().apply(request).get("fits");
             } catch (RuntimeException e) {
+                LOG.warn(e, "Group key %s stays with Iceberg: the device could not check its values", column.name());
                 return false;
             }
         });

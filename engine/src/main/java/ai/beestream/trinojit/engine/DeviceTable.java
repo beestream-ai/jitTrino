@@ -176,9 +176,12 @@ public final class DeviceTable implements AutoCloseable {
                         .transferToDevice(DataTransferMode.EVERY_EXECUTION, params, pred, predConst, keyCol, keyString, keyMult, factorCol,
                                 factorA, factorB, dict, dictSize)
                         .transferToDevice(DataTransferMode.FIRST_EXECUTION, colKind, colSlot, intData, longData, doubleData, offsets, chars,
-                                valid, codes, partials, keys, values, outKeys, outResults, groups, groupKeys, groupResults, slots, tooLong)
-                        .libraryTask("read", Cudf::readParquetColumns, path, 0, 0, numeric.stream().mapToInt(Integer::intValue).toArray(),
-                                types.toArray(new CudfType[0]), rowsHolder, cap, intData, longData, doubleData, valid, false);
+                                valid, codes, partials, keys, values, outKeys, outResults, groups, groupKeys, groupResults, slots, tooLong);
+        // A table of string columns only (a group-key check) has no numeric read: cuDF refuses an empty one.
+        if (!numeric.isEmpty()) {
+            graph.libraryTask("read", Cudf::readParquetColumns, path, 0, 0, numeric.stream().mapToInt(Integer::intValue).toArray(),
+                    types.toArray(new CudfType[0]), rowsHolder, cap, intData, longData, doubleData, valid, false);
+        }
         List<String> rowTasks = new ArrayList<>();
         if (strings > 0) {
             graph.libraryTask("readStrings", Cudf::readParquetStringColumns, path, stringColumns, rowsHolder, cap, offsets, chars,
