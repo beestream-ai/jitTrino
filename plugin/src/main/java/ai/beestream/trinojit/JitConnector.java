@@ -55,7 +55,15 @@ final class JitConnector implements Connector {
                     ConnectorTransactionHandle transaction, ConnectorSession session, ConnectorTableHandle table,
                     Set<ColumnHandle> columns, Constraint constraint) {
                 JitTableHandle t = (JitTableHandle) table;
-                return new FixedSplitSource(new JitSplit(t.schema() + "." + t.table()));
+                String name = t.schema() + "." + t.table();
+                if (t.aggregation().isPresent()) {
+                    return new FixedSplitSource(new JitSplit(name, ""));
+                }
+                List<JitSplit> splits = new java.util.ArrayList<>();
+                for (String file : tables.snapshot(t.metadataLocation()).files()) {
+                    splits.add(new JitSplit(name, file));
+                }
+                return new FixedSplitSource(splits);
             }
         };
     }
@@ -69,7 +77,11 @@ final class JitConnector implements Connector {
                     ConnectorTableHandle table, Optional<ConnectorTableCredentials> credentials,
                     List<ColumnHandle> columns, DynamicFilter dynamicFilter) {
                 JitTableHandle t = (JitTableHandle) table;
-                return new JitPageSource(t, tables.snapshot(t.metadataLocation()), columns);
+                IcebergTables.Snapshot snapshot = tables.snapshot(t.metadataLocation());
+                if (t.aggregation().isPresent()) {
+                    return new JitPageSource(t, snapshot, columns);
+                }
+                return new JitScanPageSource(t, snapshot, ((JitSplit) split).file(), columns);
             }
         };
     }
