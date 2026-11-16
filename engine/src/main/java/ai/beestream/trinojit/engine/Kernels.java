@@ -140,7 +140,7 @@ final class Kernels {
             int start = offsets.get(column * (cap + 1) + i);
             int end = offsets.get(column * (cap + 1) + i + 1);
             if (end - start > 8) {
-                tooLong.set(0, 1);
+                tooLong.set(column, 1);
             }
             long packed = 0;
             for (int b = 0; b < 8; b++) {

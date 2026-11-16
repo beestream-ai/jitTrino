@@ -371,6 +371,27 @@ final class JitMetadata implements InvocationHandler {
         return one.column() == null ? new Factor(null, 0, one.a() + one.b()) : one;
     }
 
+    /** Snapshot and string column to whether all its values fit in 8 bytes: decided once, on the device. */
+    private static final Map<String, Boolean> FITS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Whether a string column can be a device group key: every value in 8 bytes. A failed check is a no. */
+    private static boolean fitsInKey(IcebergTables.Snapshot snapshot, JitColumnHandle column) {
+        return FITS.computeIfAbsent(snapshot.metadataLocation() + "#" + column.name(), key -> {
+            Map<String, Object> request = new HashMap<>();
+            request.put("op", "fits");
+            request.put("table", snapshot.metadataLocation());
+            request.put("files", snapshot.files());
+            request.put("rows", snapshot.rows());
+            request.put("columns", List.of(new int[] {column.fileIndex(), column.kind()}));
+            request.put("chars", snapshot.rows() * 2 + (1 << 20));
+            try {
+                return (Boolean) EngineBridge.engine().apply(request).get("fits");
+            } catch (RuntimeException e) {
+                return false;
+            }
+        });
+    }
+
     private Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
             ConnectorSession session,
             ConnectorTableHandle handle,
@@ -403,6 +424,9 @@ final class JitMetadata implements InvocationHandler {
             }
             JitColumnHandle column = fileColumns.get(c.getName());
             if (column == null || column.kind() == Handles.DOUBLE || column.kind() < 0) {
+                return Optional.empty();
+            }
+            if (column.kind() == Handles.PACKED_STRING && !fitsInKey(snapshot, column)) {
                 return Optional.empty();
             }
             groupBy.add(column);

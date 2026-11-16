@@ -84,7 +84,9 @@ public final class DeviceTable implements AutoCloseable {
     private final LongArray longData;
     private final DoubleArray slots = new DoubleArray(Kernels.SLOTS);
     private final IntArray groups = new IntArray(1);
-    private final IntArray tooLong = new IntArray(1);
+    // Per string column: 1 once the load finds a value longer than 8 bytes, which cannot be a key.
+    private final IntArray tooLong;
+    private boolean[] fits = new boolean[0];
     private final LongArray groupKeys = new LongArray(MAX_KEYS * MAX_GROUPS);
     private final DoubleArray groupResults = new DoubleArray((MAX_VALUES + 1) * MAX_GROUPS);
     private final TornadoExecutionPlan plan;
@@ -135,6 +137,7 @@ public final class DeviceTable implements AutoCloseable {
         }
         // Packed strings take the long slots after the INT64 columns'.
         this.strings = stringList.size();
+        this.tooLong = new IntArray(Math.max(1, strings));
         this.firstString = longs;
         this.stringOf = new int[columns.size()];
         Arrays.fill(stringOf, -1);
@@ -145,7 +148,12 @@ public final class DeviceTable implements AutoCloseable {
             stringColumns[s] = columns.get(stringList.get(s)).fileIndex();
         }
         int longSlots = longs + strings;
-        int charsStride = (int) Math.max(1024, Math.min(Integer.MAX_VALUE - 8, charsPerString));
+        if (strings > 0 && (long) strings * Math.max(1024, charsPerString) > Integer.MAX_VALUE - 8) {
+            // The device's string bytes are indexed with ints: refuse before anything runs.
+            throw new UnsupportedOperationException(
+                    strings + " string columns of up to " + charsPerString + " bytes each are beyond the device's 2 GB of string bytes");
+        }
+        int charsStride = (int) Math.max(1024, charsPerString);
 
         IntArray intData = new IntArray(Math.max(1, ints * cap));
         this.longData = new LongArray(Math.max(1, longSlots * cap));
@@ -228,6 +236,11 @@ public final class DeviceTable implements AutoCloseable {
         }
         if (!loaded) {
             load();
+        }
+        for (int k : keysUsed) {
+            if (stringOf[k] >= 0 && !fits[stringOf[k]]) {
+                throw new UnsupportedOperationException("A group-key string column has values longer than 8 bytes");
+            }
         }
         // The values, then one more: a count of each group's rows.
         int all = nValues + 1;
@@ -384,8 +397,9 @@ public final class DeviceTable implements AutoCloseable {
         rowsHolder[0] = rows;
         TornadoExecutionResult result = plan.execute();
         loaded = true;
-        if (tooLong.get(0) != 0) {
-            throw new UnsupportedOperationException("A string column has values longer than 8 bytes");
+        fits = new boolean[strings];
+        for (int s = 0; s < strings; s++) {
+            fits[s] = tooLong.get(s) == 0;
         }
         if (strings == 0) {
             return;
@@ -403,6 +417,14 @@ public final class DeviceTable implements AutoCloseable {
                 dict.set(s * Kernels.DICT + d, sorted[d]);
             }
         }
+    }
+
+    /** Whether every value of the column (a packed string) fits in 8 bytes; loads the table first. */
+    public synchronized boolean fits(int column) {
+        if (!loaded) {
+            load();
+        }
+        return stringOf[column] < 0 || fits[stringOf[column]];
     }
 
     public long rows() {

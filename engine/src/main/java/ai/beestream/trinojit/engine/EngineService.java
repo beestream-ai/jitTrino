@@ -20,6 +20,9 @@ import java.util.function.Function;
  * factors} int[], {@code a} double[], {@code b} double[], all over indices into {@code columns}.
  * Reply: {@code groups} Integer, {@code keys} long[][], {@code sums} double[][].
  *
+ * <p>Request {@code op=fits}: the table and {@code columns} as above, the first a string column.
+ * Reply: {@code fits} Boolean, whether all its values fit in 8 bytes and so can be a group key.
+ *
  * <p>The device keeps one table at a time: its columns stay resident across queries, and a query
  * needing a column it lacks rebuilds it with the union.
  */
@@ -39,7 +42,7 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                 return FileScan.scan((String) request.get("file"), (List<int[]>) request.get("columns"), (Long) request.get("chars"));
             }
         }
-        if (!"aggregate".equals(op)) {
+        if (!"aggregate".equals(op) && !"fits".equals(op)) {
             throw new IllegalArgumentException("Unknown op " + op);
         }
         String key = (String) request.get("table");
@@ -64,6 +67,9 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                     resident.close();
                     resident = null;
                 }
+                // Until the new table exists there is none: a failed build leaves nothing stale.
+                residentKey = null;
+                residentColumns = List.of();
                 List<DeviceTable.Column> spec = new ArrayList<>();
                 for (List<Integer> column : wanted) {
                     spec.add(new DeviceTable.Column(column.get(0), DeviceTable.Kind.values()[column.get(1)]));
@@ -71,6 +77,33 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                 resident = new DeviceTable(files, rows, spec, chars);
                 residentKey = key;
                 residentColumns = wanted;
+            }
+            if ("fits".equals(op)) {
+                // Planning asks whether a string column can be a group key: every value in 8 bytes.
+                boolean fits;
+                try {
+                    fits = resident.fits(map[0]);
+                } catch (RuntimeException failure) {
+                    long needed = charsNeeded(failure);
+                    resident.close();
+                    resident = null;
+                    residentKey = null;
+                    residentColumns = List.of();
+                    if (needed < 0) {
+                        throw failure;
+                    }
+                    List<DeviceTable.Column> spec = new ArrayList<>();
+                    for (List<Integer> column : wanted) {
+                        spec.add(new DeviceTable.Column(column.get(0), DeviceTable.Kind.values()[column.get(1)]));
+                    }
+                    resident = new DeviceTable(files, rows, spec, needed + needed / 8);
+                    residentKey = key;
+                    residentColumns = wanted;
+                    fits = resident.fits(map[0]);
+                }
+                Map<String, Object> reply = new HashMap<>();
+                reply.put("fits", fits);
+                return reply;
             }
             DeviceTable.Result result;
             try {
@@ -81,6 +114,7 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                 resident.close();
                 resident = null;
                 residentKey = null;
+                residentColumns = List.of();
                 if (needed < 0) {
                     throw failure;
                 }
