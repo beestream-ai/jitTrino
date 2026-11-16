@@ -108,7 +108,7 @@ final class JitPageSource implements ConnectorPageSource {
         request.put("files", snapshot.files());
         request.put("rows", snapshot.rows());
         request.put("columns", columns);
-        request.put("chars", snapshot.rows() * 16 + (1 << 20));
+        request.put("chars", snapshot.rows() * 2 + (1 << 20));
         request.put("predicates", predicates);
         request.put("constants", constants);
         request.put("keys", keys);

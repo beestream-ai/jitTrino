@@ -1,0 +1,436 @@
+WARNING: Using incubator modules: jdk.incubator.vector
+11 files, 59,986,052 rows
+plan built in 3.093 s
+{
+    "table": {
+        "TOTAL_TASK_GRAPH_TIME": "812785419",
+        "TOTAL_DISPATCH_DATA_TRANSFERS_TIME": "359839753",
+        "COPY_OUT_TIME": "368384",
+        "TOTAL_BYTE_CODE_GENERATION": "64162508",
+        "TOTAL_KERNEL_TIME": "212364246",
+        "TOTAL_DISPATCH_KERNEL_TIME": "486566",
+        "TOTAL_TC_COMPILE_TIME": "79635249",
+        "TOTAL_DRIVER_COMPILE_TIME": "32787745",
+        "COPY_IN_TIME": "360316384",
+        "TOTAL_COPY_OUT_SIZE_BYTES": "6291528",
+        "TOTAL_COPY_IN_SIZE_BYTES": "5764965864",
+        "ALLOCATION_BYTES": "15662687152",
+        "table.readStrings": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetStringColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "18761734"
+        }, 
+        "table.evaluate": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.evaluate",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "64127",
+            "TASK_COMPILE_TC_TIME": "14964061",
+            "TASK_COMPILE_DRIVER_TIME": "1139648",
+            "TASK_KERNEL_TIME": "7767040"
+        }, 
+        "table.aggregate": {
+            "BACKEND": "CUDA",
+            "METHOD": "groupAggregateLongs",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "50933981"
+        }, 
+        "table.pack0": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "63021",
+            "TASK_COMPILE_TC_TIME": "55964464",
+            "TASK_COMPILE_DRIVER_TIME": "8668817",
+            "TASK_KERNEL_TIME": "1208000"
+        }, 
+        "table.read": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "132771955"
+        }, 
+        "table.collect": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.collectGroups",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "64127",
+            "TASK_COMPILE_TC_TIME": "3667361",
+            "TASK_COMPILE_DRIVER_TIME": "551335",
+            "TASK_KERNEL_TIME": "34816"
+        }, 
+        "table.pack1": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "63021",
+            "TASK_COMPILE_TC_TIME": "5039363",
+            "TASK_COMPILE_DRIVER_TIME": "22427945",
+            "TASK_KERNEL_TIME": "886720"
+        }
+    }
+}
+
+{
+    "table": {
+        "TOTAL_TASK_GRAPH_TIME": "12075651",
+        "TOTAL_DISPATCH_DATA_TRANSFERS_TIME": "28466",
+        "COPY_OUT_TIME": "366944",
+        "TOTAL_KERNEL_TIME": "10457009",
+        "TOTAL_DISPATCH_KERNEL_TIME": "174720",
+        "COPY_IN_TIME": "38144",
+        "TOTAL_COPY_OUT_SIZE_BYTES": "6291528",
+        "TOTAL_COPY_IN_SIZE_BYTES": "1044",
+        "ALLOCATION_BYTES": "15662687152",
+        "table.readStrings": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetStringColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "41516"
+        }, 
+        "table.evaluate": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.evaluate",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "2478880"
+        }, 
+        "table.aggregate": {
+            "BACKEND": "CUDA",
+            "METHOD": "groupAggregateLongs",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "6041060"
+        }, 
+        "table.pack0": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "866304"
+        }, 
+        "table.read": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "101697"
+        }, 
+        "table.collect": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.collectGroups",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "39744"
+        }, 
+        "table.pack1": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "887808"
+        }
+    }
+}
+
+run 0: q1 0.8157 s, q6 0.0123 s
+{
+    "table": {
+        "TOTAL_TASK_GRAPH_TIME": "50606333",
+        "TOTAL_DISPATCH_DATA_TRANSFERS_TIME": "34323",
+        "COPY_OUT_TIME": "369984",
+        "TOTAL_KERNEL_TIME": "48926945",
+        "TOTAL_DISPATCH_KERNEL_TIME": "85460",
+        "COPY_IN_TIME": "39168",
+        "TOTAL_COPY_OUT_SIZE_BYTES": "6291528",
+        "TOTAL_COPY_IN_SIZE_BYTES": "1044",
+        "ALLOCATION_BYTES": "15662687152",
+        "table.readStrings": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetStringColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "41891"
+        }, 
+        "table.evaluate": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.evaluate",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "7771136"
+        }, 
+        "table.aggregate": {
+            "BACKEND": "CUDA",
+            "METHOD": "groupAggregateLongs",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "39335543"
+        }, 
+        "table.pack0": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "838656"
+        }, 
+        "table.read": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "45767"
+        }, 
+        "table.collect": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.collectGroups",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "22528"
+        }, 
+        "table.pack1": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "871424"
+        }
+    }
+}
+
+{
+    "table": {
+        "TOTAL_TASK_GRAPH_TIME": "11980390",
+        "TOTAL_DISPATCH_DATA_TRANSFERS_TIME": "29802",
+        "COPY_OUT_TIME": "365088",
+        "TOTAL_KERNEL_TIME": "10520381",
+        "TOTAL_DISPATCH_KERNEL_TIME": "231501",
+        "COPY_IN_TIME": "37600",
+        "TOTAL_COPY_OUT_SIZE_BYTES": "6291528",
+        "TOTAL_COPY_IN_SIZE_BYTES": "1044",
+        "ALLOCATION_BYTES": "15662687152",
+        "table.readStrings": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetStringColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "26153"
+        }, 
+        "table.evaluate": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.evaluate",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "2545440"
+        }, 
+        "table.aggregate": {
+            "BACKEND": "CUDA",
+            "METHOD": "groupAggregateLongs",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "6114866"
+        }, 
+        "table.pack0": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "826368"
+        }, 
+        "table.read": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "33410"
+        }, 
+        "table.collect": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.collectGroups",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "34752"
+        }, 
+        "table.pack1": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "939392"
+        }
+    }
+}
+
+run 1: q1 0.0509 s, q6 0.0121 s
+{
+    "table": {
+        "TOTAL_TASK_GRAPH_TIME": "50988195",
+        "TOTAL_DISPATCH_DATA_TRANSFERS_TIME": "31837",
+        "COPY_OUT_TIME": "365408",
+        "TOTAL_KERNEL_TIME": "49557820",
+        "TOTAL_DISPATCH_KERNEL_TIME": "56136",
+        "COPY_IN_TIME": "43488",
+        "TOTAL_COPY_OUT_SIZE_BYTES": "6291528",
+        "TOTAL_COPY_IN_SIZE_BYTES": "1044",
+        "ALLOCATION_BYTES": "15662687152",
+        "table.readStrings": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetStringColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "28030"
+        }, 
+        "table.evaluate": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.evaluate",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "7772160"
+        }, 
+        "table.aggregate": {
+            "BACKEND": "CUDA",
+            "METHOD": "groupAggregateLongs",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "40014189"
+        }, 
+        "table.pack0": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "825344"
+        }, 
+        "table.read": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "34609"
+        }, 
+        "table.collect": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.collectGroups",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "72410",
+            "TASK_KERNEL_TIME": "19456"
+        }, 
+        "table.pack1": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "64127",
+            "TASK_KERNEL_TIME": "864032"
+        }
+    }
+}
+
+{
+    "table": {
+        "TOTAL_TASK_GRAPH_TIME": "12212711",
+        "TOTAL_DISPATCH_DATA_TRANSFERS_TIME": "30298",
+        "COPY_OUT_TIME": "362368",
+        "TOTAL_KERNEL_TIME": "10291694",
+        "TOTAL_DISPATCH_KERNEL_TIME": "61265",
+        "COPY_IN_TIME": "42207",
+        "TOTAL_COPY_OUT_SIZE_BYTES": "6291528",
+        "TOTAL_COPY_IN_SIZE_BYTES": "1044",
+        "ALLOCATION_BYTES": "15662687152",
+        "table.readStrings": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetStringColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "23230"
+        }, 
+        "table.evaluate": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.evaluate",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "72410",
+            "TASK_KERNEL_TIME": "2448576"
+        }, 
+        "table.aggregate": {
+            "BACKEND": "CUDA",
+            "METHOD": "groupAggregateLongs",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "6078994"
+        }, 
+        "table.pack0": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "72410",
+            "TASK_KERNEL_TIME": "820224"
+        }, 
+        "table.read": {
+            "BACKEND": "CUDA",
+            "METHOD": "readParquetColumns",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TASK_KERNEL_TIME": "32830"
+        }, 
+        "table.collect": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.collectGroups",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "TOTAL_COPY_IN_SIZE_BYTES": "32",
+            "POWER_USAGE_mW": "72410",
+            "TASK_KERNEL_TIME": "22688"
+        }, 
+        "table.pack1": {
+            "BACKEND": "CUDA",
+            "METHOD": "Kernels.packStrings",
+            "DEVICE_ID": "0:0",
+            "DEVICE": "NVIDIA GeForce RTX 4090",
+            "POWER_USAGE_mW": "72410",
+            "TASK_KERNEL_TIME": "865152"
+        }
+    }
+}
+
+run 2: q1 0.0514 s, q6 0.0124 s
+A | F | 3.77518399E8 | 5.660657277972504E11 | 5.3775910427806647E11 | 5.592766708921172E11 | 25.500975103007097 | 38237.15100895857 | 0.05000657454024156 | 14804077
+N | F | 9851614.0 | 1.4767438399169985E10 | 1.4028805792211435E10 | 1.4590490998366716E10 | 25.522448302840946 | 38257.8106600811 | 0.04997336773765666 | 385998
+N | O | 7.43124873E8 | 1.1143022869018792E12 | 1.0585809221449624E12 | 1.1009370001705916E12 | 25.498075870689316 | 38233.90292348178 | 0.05000081182112848 | 29144351
+R | F | 3.7773283E8 | 5.66431054976001E11 | 5.381109226647668E11 | 5.596347808850867E11 | 25.50838478968014 | 38251.21927355983 | 0.049996792314085735 | 14808183
+q6 revenue 1.2301136360100992E9

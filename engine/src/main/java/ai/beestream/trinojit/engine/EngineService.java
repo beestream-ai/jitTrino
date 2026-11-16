@@ -67,20 +67,56 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                 residentKey = key;
                 residentColumns = wanted;
             }
-            DeviceTable.Result result =
-                    resident.aggregate(
-                            remap((int[]) request.get("predicates"), map, true),
-                            (double[]) request.get("constants"),
-                            remap((int[]) request.get("keys"), map, false),
-                            remap((int[]) request.get("factors"), map, false),
-                            (double[]) request.get("a"),
-                            (double[]) request.get("b"));
+            DeviceTable.Result result;
+            try {
+                result = run(request, map);
+            } catch (RuntimeException failure) {
+                // A string column decoded to more bytes than guessed: rebuild at the exact size.
+                long needed = charsNeeded(failure);
+                resident.close();
+                resident = null;
+                residentKey = null;
+                if (needed < 0) {
+                    throw failure;
+                }
+                List<DeviceTable.Column> spec = new ArrayList<>();
+                for (List<Integer> column : wanted) {
+                    spec.add(new DeviceTable.Column(column.get(0), DeviceTable.Kind.values()[column.get(1)]));
+                }
+                resident = new DeviceTable(files, rows, spec, needed + needed / 8);
+                residentKey = key;
+                residentColumns = wanted;
+                result = run(request, map);
+            }
             Map<String, Object> reply = new HashMap<>();
             reply.put("groups", result.groups());
             reply.put("keys", result.keys());
             reply.put("sums", result.sums());
             return reply;
         }
+    }
+
+    private static DeviceTable.Result run(Map<String, Object> request, int[] map) {
+        return resident.aggregate(
+                            remap((int[]) request.get("predicates"), map, true),
+                            (double[]) request.get("constants"),
+                            remap((int[]) request.get("keys"), map, false),
+                            remap((int[]) request.get("factors"), map, false),
+                            (double[]) request.get("a"),
+                            (double[]) request.get("b"));
+    }
+
+    private static final java.util.regex.Pattern CHARS_NEEDED = java.util.regex.Pattern.compile("decodes to (\\d+) bytes, beyond");
+
+    /** The bytes a string column needed, when that is why the load failed, else -1. */
+    private static long charsNeeded(Throwable failure) {
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            java.util.regex.Matcher m = CHARS_NEEDED.matcher(String.valueOf(t.getMessage()));
+            if (m.find()) {
+                return Long.parseLong(m.group(1));
+            }
+        }
+        return -1;
     }
 
     /** Column indices of the request mapped to the resident table's; negatives stay. */
