@@ -1,0 +1,1 @@
+SELECT sum(extendedprice * discount) AS revenue FROM lineitem_sf10 WHERE shipdate >= DATE '1994-01-01' AND shipdate < DATE '1995-01-01' AND discount BETWEEN 0.06 - 0.01 AND 0.06 + 0.01 AND quantity < 24
