@@ -40,7 +40,14 @@ import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 final class IcebergTables {
 
     /** A table's columns and files at its current snapshot. */
-    record Snapshot(String metadataLocation, List<JitColumnHandle> columns, List<String> files, long rows, Map<String, Long> nullCounts) {
+    record Snapshot(
+            String metadataLocation,
+            long snapshotId,
+            boolean deletes,
+            List<JitColumnHandle> columns,
+            List<String> files,
+            long rows,
+            Map<String, Long> nullCounts) {
 
         /** Whether the column holds no nulls in any file, as the manifests count them. */
         boolean nullFree(String column) {
@@ -93,6 +100,12 @@ final class IcebergTables {
         }
     }
 
+    /** The table's current snapshot, or null when the warehouse has no such table. */
+    Snapshot current(SchemaTableName name) {
+        String location = metadataLocation(name);
+        return location == null ? null : snapshot(location);
+    }
+
     Snapshot snapshot(String metadataLocation) {
         return snapshots.computeIfAbsent(metadataLocation, this::load);
     }
@@ -106,12 +119,14 @@ final class IcebergTables {
             columns.add(column(field, i));
         }
         List<String> files = new ArrayList<>();
+        boolean deletes = false;
         long rows = 0;
         Map<Integer, Long> nulls = new ConcurrentHashMap<>();
         try (CloseableIterable<FileScanTask> tasks = table.newScan().includeColumnStats().planFiles()) {
             for (FileScanTask task : tasks) {
                 if (!task.deletes().isEmpty()) {
-                    throw new TrinoException(NOT_SUPPORTED, "Tables with delete files are not supported yet");
+                    // The device reads data files only: such a table stays with the Iceberg connector.
+                    deletes = true;
                 }
                 DataFile file = task.file();
                 files.add(local(file.location()));
@@ -129,7 +144,8 @@ final class IcebergTables {
         for (Types.NestedField field : fields) {
             byName.put(field.name(), nulls.getOrDefault(field.fieldId(), 0L));
         }
-        return new Snapshot(metadataLocation, columns, files, rows, byName);
+        long snapshotId = table.currentSnapshot() == null ? -1 : table.currentSnapshot().snapshotId();
+        return new Snapshot(metadataLocation, snapshotId, deletes, columns, files, rows, byName);
     }
 
     private static JitColumnHandle column(Types.NestedField field, int index) {

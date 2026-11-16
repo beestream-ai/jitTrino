@@ -1,5 +1,8 @@
 package ai.beestream.trinojit;
 
+import io.trino.plugin.iceberg.IcebergColumnHandle;
+import io.trino.plugin.iceberg.IcebergTableHandle;
+import io.trino.plugin.iceberg.TableType;
 import io.trino.spi.connector.AggregateFunction;
 import io.trino.spi.connector.AggregationApplicationResult;
 import io.trino.spi.connector.Assignment;
@@ -8,12 +11,10 @@ import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableHandle;
-import io.trino.spi.connector.ConnectorTableMetadata;
-import io.trino.spi.connector.ConnectorTableVersion;
+import io.trino.spi.connector.ConnectorTableProperties;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.ProjectionApplicationResult;
-import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Constant;
@@ -28,12 +29,17 @@ import io.trino.spi.type.DoubleType;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.Type;
 
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.spi.expression.StandardFunctions.ADD_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.CAST_FUNCTION_NAME;
@@ -42,129 +48,169 @@ import static io.trino.spi.expression.StandardFunctions.NEGATE_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.SUBTRACT_FUNCTION_NAME;
 
 /**
- * Tables and columns from the Iceberg catalog, and the pushdown of filters (single ranges over
- * null-free numeric and date columns), value expressions (products of up to four affine factors)
- * and aggregations ({@code sum}, {@code count}, {@code avg}, grouped by up to four columns).
- * Anything else is declined, and Trino keeps it.
+ * The Iceberg connector's metadata with three operations taken over.
+ *
+ * <ul>
+ *   <li>{@code applyFilter}: single-range predicates over null-free numeric and date columns are
+ *       enforced by this connector -- on the device under a pushed aggregation, on the scan's pages
+ *       otherwise -- so that an aggregation over a filtered table can be pushed down at all.
+ *   <li>{@code applyProjection}: products of affine factors of null-free DOUBLE columns become
+ *       columns this connector computes.
+ *   <li>{@code applyAggregation}: {@code sum}, {@code avg} and {@code count} grouped by up to four
+ *       columns run on the device, when the table's current snapshot has no delete files.
+ * </ul>
+ *
+ * Every other call goes to the Iceberg connector with this connector's handles unwrapped, so DML,
+ * time travel, statistics and plain scans behave as the Iceberg connector's do.
  */
-final class JitMetadata implements ConnectorMetadata {
+final class JitMetadata implements InvocationHandler {
 
     static final int FACTORS = 4;
-
-    // engine predicate operators
     static final int EQ = 0;
     static final int LT = 2;
     static final int LE = 3;
     static final int GT = 4;
     static final int GE = 5;
 
+    /** Pushdowns that would change what the scan returns: declined on a handle this connector extended. */
+    private static final Set<String> DECLINED =
+            Set.of("applyLimit", "applyTopN", "applySample", "applyTableScanRedirect", "applyJoin", "applyTableFunction");
+
+    private final ConnectorMetadata delegate;
     private final IcebergTables tables;
 
-    JitMetadata(IcebergTables tables) {
+    private JitMetadata(ConnectorMetadata delegate, IcebergTables tables) {
+        this.delegate = delegate;
         this.tables = tables;
     }
 
-    @Override
-    public List<String> listSchemaNames(ConnectorSession session) {
-        return tables.schemas();
+    static ConnectorMetadata wrap(ConnectorMetadata delegate, IcebergTables tables) {
+        return (ConnectorMetadata) Proxy.newProxyInstance(
+                JitMetadata.class.getClassLoader(), new Class<?>[] {ConnectorMetadata.class}, new JitMetadata(delegate, tables));
     }
 
     @Override
-    public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schema) {
-        List<SchemaTableName> names = new ArrayList<>();
-        for (String s : schema.map(List::of).orElseGet(tables::schemas)) {
-            names.addAll(tables.tables(s));
+    @SuppressWarnings("unchecked")
+    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        if (method.getDeclaringClass() == Object.class) {
+            return switch (method.getName()) {
+                case "equals" -> proxy == args[0];
+                case "hashCode" -> System.identityHashCode(proxy);
+                default -> "JitMetadata(" + delegate + ")";
+            };
         }
-        return names;
-    }
-
-    @Override
-    public ConnectorTableHandle getTableHandle(
-            ConnectorSession session,
-            SchemaTableName name,
-            Optional<ConnectorTableVersion> startVersion,
-            Optional<ConnectorTableVersion> endVersion) {
-        if (startVersion.isPresent() || endVersion.isPresent()) {
-            return null;
+        String name = method.getName();
+        int arity = args == null ? 0 : args.length;
+        if (name.equals("applyFilter") && arity == 3) {
+            return applyFilter((ConnectorSession) args[0], (ConnectorTableHandle) args[1], (Constraint) args[2]);
         }
-        String location = tables.metadataLocation(name);
-        if (location == null) {
-            return null;
+        if (name.equals("applyProjection") && arity == 4) {
+            return applyProjection((ConnectorSession) args[0], (ConnectorTableHandle) args[1],
+                    (List<ConnectorExpression>) args[2], (Map<String, ColumnHandle>) args[3]);
         }
-        return new JitTableHandle(name.getSchemaName(), name.getTableName(), location, List.of(), Optional.empty());
-    }
-
-    @Override
-    public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle handle) {
-        JitTableHandle table = (JitTableHandle) handle;
-        List<ColumnMetadata> columns = new ArrayList<>();
-        for (JitColumnHandle c : snapshot(table).columns()) {
-            columns.add(new ColumnMetadata(c.name(), c.type()));
+        if (name.equals("applyAggregation") && arity == 5) {
+            return applyAggregation((ConnectorSession) args[0], (ConnectorTableHandle) args[1],
+                    (List<AggregateFunction>) args[2], (Map<String, ColumnHandle>) args[3], (List<List<ColumnHandle>>) args[4]);
         }
-        return new ConnectorTableMetadata(new SchemaTableName(table.schema(), table.table()), columns);
-    }
-
-    @Override
-    public Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle handle) {
-        Map<String, ColumnHandle> handles = new LinkedHashMap<>();
-        for (JitColumnHandle c : snapshot((JitTableHandle) handle).columns()) {
-            handles.put(c.name(), c);
-        }
-        return handles;
-    }
-
-    @Override
-    public ColumnMetadata getColumnMetadata(ConnectorSession session, ConnectorTableHandle table, ColumnHandle column) {
-        JitColumnHandle c = (JitColumnHandle) column;
-        return new ColumnMetadata(c.name(), c.type());
-    }
-
-    private IcebergTables.Snapshot snapshot(JitTableHandle table) {
-        return tables.snapshot(table.metadataLocation());
-    }
-
-    @Override
-    public Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(
-            ConnectorSession session, ConnectorTableHandle handle, Constraint constraint) {
-        JitTableHandle table = (JitTableHandle) handle;
-        if (table.aggregation().isPresent() || constraint.getSummary().getDomains().isEmpty()) {
+        if (DECLINED.contains(name) && hasJitHandle(args)) {
             return Optional.empty();
         }
-        IcebergTables.Snapshot snapshot = snapshot(table);
-        List<JitPredicate> predicates = new ArrayList<>(table.predicates());
-        Map<ColumnHandle, Domain> remaining = new HashMap<>();
-        boolean accepted = false;
-        for (Map.Entry<ColumnHandle, Domain> entry : constraint.getSummary().getDomains().get().entrySet()) {
-            JitColumnHandle column = (JitColumnHandle) entry.getKey();
-            List<JitPredicate> translated = predicates(column, entry.getValue(), snapshot);
-            if (translated == null) {
-                remaining.put(column, entry.getValue());
-            } else {
-                predicates.addAll(translated);
-                accepted = true;
+        if (name.equals("getColumnMetadata") && arity == 3 && args[2] instanceof JitColumnHandle column) {
+            return new ColumnMetadata(column.name(), column.type());
+        }
+        if (name.equals("getTableProperties") && arity == 2 && args[1] instanceof JitTableHandle jit && jit.aggregation().isPresent()) {
+            return new ConnectorTableProperties();
+        }
+        Object[] unwrapped = args == null ? null : args.clone();
+        for (int i = 0; i < arity; i++) {
+            if (unwrapped[i] instanceof JitTableHandle jit) {
+                unwrapped[i] = jit.base();
             }
         }
-        if (!accepted) {
+        try {
+            return method.invoke(delegate, unwrapped);
+        } catch (InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
+
+    private static boolean hasJitHandle(Object[] args) {
+        if (args != null) {
+            for (Object arg : args) {
+                if (arg instanceof JitTableHandle) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** The table's current snapshot, when the handle reads it and the device could answer for it; else null. */
+    private IcebergTables.Snapshot snapshot(ConnectorTableHandle base) {
+        if (!(base instanceof IcebergTableHandle iceberg) || iceberg.getTableType() != TableType.DATA) {
+            return null;
+        }
+        IcebergTables.Snapshot snapshot = tables.current(iceberg.getSchemaTableName());
+        if (snapshot == null || iceberg.getSnapshotId().isEmpty() || iceberg.getSnapshotId().getAsLong() != snapshot.snapshotId()) {
+            return null;
+        }
+        return snapshot;
+    }
+
+    private Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(
+            ConnectorSession session, ConnectorTableHandle handle, Constraint constraint) {
+        JitTableHandle jit = handle instanceof JitTableHandle j ? j : null;
+        if (jit != null && jit.aggregation().isPresent()) {
             return Optional.empty();
         }
-        return Optional.of(
-                new ConstraintApplicationResult<>(
-                        new JitTableHandle(table.schema(), table.table(), table.metadataLocation(), predicates, Optional.empty()),
-                        TupleDomain.withColumnDomains(remaining),
-                        constraint.getExpression(),
-                        false));
+        ConnectorTableHandle base = JitTableHandle.base(handle);
+        Optional<ConstraintApplicationResult<ConnectorTableHandle>> iceberg = delegate.applyFilter(session, base, constraint);
+        ConnectorTableHandle newBase = iceberg.map(ConstraintApplicationResult::getHandle).orElse(base);
+
+        IcebergTables.Snapshot snapshot = snapshot(newBase);
+        List<JitPredicate> predicates = new ArrayList<>(jit == null ? List.of() : jit.predicates());
+        Map<String, ColumnHandle> sources = new LinkedHashMap<>(jit == null ? Map.of() : jit.sources());
+        Map<ColumnHandle, Domain> remaining = new HashMap<>();
+        boolean claimed = false;
+        if (snapshot != null && constraint.getSummary().getDomains().isPresent()) {
+            for (Map.Entry<ColumnHandle, Domain> entry : constraint.getSummary().getDomains().get().entrySet()) {
+                List<JitPredicate> translated = entry.getKey() instanceof IcebergColumnHandle column
+                        ? predicates(column, entry.getValue(), snapshot)
+                        : null;
+                if (translated == null) {
+                    remaining.put(entry.getKey(), entry.getValue());
+                } else {
+                    predicates.addAll(translated);
+                    sources.put(((IcebergColumnHandle) entry.getKey()).getName(), entry.getKey());
+                    claimed = true;
+                }
+            }
+        }
+        if (!claimed) {
+            if (iceberg.isEmpty()) {
+                return Optional.empty();
+            }
+            // Iceberg's own result; this connector's earlier predicates stay with the handle.
+            ConstraintApplicationResult<ConnectorTableHandle> r = iceberg.get();
+            ConnectorTableHandle h = jit == null ? r.getHandle() : new JitTableHandle(r.getHandle(), jit.predicates(), jit.sources(), Optional.empty());
+            return Optional.of(new ConstraintApplicationResult<>(h, r.getRemainingFilter(), r.getRemainingExpression().orElse(constraint.getExpression()),
+                    r.isPrecalculateStatistics()));
+        }
+        TupleDomain<ColumnHandle> remainingFilter = constraint.getSummary().isNone() ? TupleDomain.none() : TupleDomain.withColumnDomains(remaining);
+        return Optional.of(new ConstraintApplicationResult<>(
+                new JitTableHandle(newBase, predicates, sources, Optional.empty()), remainingFilter, constraint.getExpression(), false));
     }
 
     /** A domain as predicates: one range over a null-free numeric or date column; else null. */
-    private static List<JitPredicate> predicates(JitColumnHandle column, Domain domain, IcebergTables.Snapshot snapshot) {
-        if (!column.fromTable() || !snapshot.nullFree(column.name())) {
+    private static List<JitPredicate> predicates(IcebergColumnHandle column, Domain domain, IcebergTables.Snapshot snapshot) {
+        if (!column.isBaseColumn() || !snapshot.nullFree(column.getName())) {
             return null;
         }
-        Type type = column.type();
+        Type type = column.getType();
         if (!(type instanceof DoubleType || type instanceof BigintType || type instanceof IntegerType || type instanceof DateType)) {
             return null;
         }
-        if (domain.isNone() || domain.getValues().isAll()) {
+        if (domain.isNone() || domain.getValues().isAll() || domain.isNullAllowed()) {
             return null;
         }
         List<Range> ranges = domain.getValues().getRanges().getOrderedRanges();
@@ -172,16 +218,17 @@ final class JitMetadata implements ConnectorMetadata {
             return null;
         }
         Range range = ranges.get(0);
+        String name = column.getName();
         List<JitPredicate> out = new ArrayList<>();
         if (range.isSingleValue()) {
-            out.add(new JitPredicate(column.name(), EQ, number(range.getSingleValue())));
+            out.add(new JitPredicate(name, EQ, number(range.getSingleValue())));
             return out;
         }
         if (!range.isLowUnbounded()) {
-            out.add(new JitPredicate(column.name(), range.isLowInclusive() ? GE : GT, number(range.getLowBoundedValue())));
+            out.add(new JitPredicate(name, range.isLowInclusive() ? GE : GT, number(range.getLowBoundedValue())));
         }
         if (!range.isHighUnbounded()) {
-            out.add(new JitPredicate(column.name(), range.isHighInclusive() ? LE : LT, number(range.getHighBoundedValue())));
+            out.add(new JitPredicate(name, range.isHighInclusive() ? LE : LT, number(range.getHighBoundedValue())));
         }
         return out;
     }
@@ -190,68 +237,89 @@ final class JitMetadata implements ConnectorMetadata {
         return value instanceof Double d ? d : ((Number) value).doubleValue();
     }
 
-    @Override
-    public Optional<ProjectionApplicationResult<ConnectorTableHandle>> applyProjection(
+    private Optional<ProjectionApplicationResult<ConnectorTableHandle>> applyProjection(
             ConnectorSession session,
             ConnectorTableHandle handle,
             List<ConnectorExpression> projections,
             Map<String, ColumnHandle> assignments) {
-        JitTableHandle table = (JitTableHandle) handle;
-        if (table.aggregation().isPresent()) {
+        JitTableHandle jit = handle instanceof JitTableHandle j ? j : null;
+        if (jit != null && jit.aggregation().isPresent()) {
             return Optional.empty();
         }
+        boolean ownColumns = assignments.values().stream().anyMatch(JitColumnHandle.class::isInstance);
+        IcebergTables.Snapshot snapshot = snapshot(JitTableHandle.base(handle));
         List<ConnectorExpression> newProjections = new ArrayList<>();
-        List<Assignment> newAssignments = new ArrayList<>();
-        Map<String, JitColumnHandle> seen = new LinkedHashMap<>();
-        boolean pushedExpression = false;
+        Map<String, Assignment> newAssignments = new LinkedHashMap<>();
+        Map<String, ColumnHandle> sources = new LinkedHashMap<>(jit == null ? Map.of() : jit.sources());
+        boolean pushed = false;
         int n = 0;
         for (ConnectorExpression projection : projections) {
             if (projection instanceof Variable v) {
-                JitColumnHandle column = (JitColumnHandle) assignments.get(v.getName());
-                seen.putIfAbsent(v.getName(), column);
+                ColumnHandle column = assignments.get(v.getName());
+                newAssignments.putIfAbsent(v.getName(), new Assignment(v.getName(), column, v.getType()));
                 newProjections.add(v);
                 continue;
             }
-            List<Factor> factors = factors(projection, assignments);
+            List<Factor> factors = snapshot == null ? null : factors(projection, assignments, snapshot);
             if (factors == null || factors.size() > FACTORS || !(projection.getType() instanceof DoubleType)) {
-                return Optional.empty();
+                if (ownColumns) {
+                    return Optional.empty();
+                }
+                return iceberg(session, handle, jit, projections, assignments);
             }
             List<String> cols = new ArrayList<>();
             List<Double> a = new ArrayList<>();
             List<Double> b = new ArrayList<>();
             for (Factor f : factors) {
-                cols.add(f.column());
+                cols.add(f.column() == null ? null : f.column().getName());
                 a.add(f.a());
                 b.add(f.b());
+                if (f.column() != null) {
+                    sources.put(f.column().getName(), f.column());
+                }
             }
             String name = "expr$" + n++ + "$" + Integer.toHexString(projection.toString().hashCode());
             JitColumnHandle expr =
                     new JitColumnHandle(name, DoubleType.DOUBLE, -1, Handles.DOUBLE, Optional.of(new JitExpression(cols, a, b)), Optional.empty());
-            seen.put(name, expr);
+            newAssignments.put(name, new Assignment(name, expr, DoubleType.DOUBLE));
             newProjections.add(new Variable(name, DoubleType.DOUBLE));
-            pushedExpression = true;
+            pushed = true;
         }
-        if (!pushedExpression) {
-            return Optional.empty();
+        if (!pushed) {
+            return ownColumns ? Optional.empty() : iceberg(session, handle, jit, projections, assignments);
         }
-        for (Map.Entry<String, JitColumnHandle> e : seen.entrySet()) {
-            newAssignments.add(new Assignment(e.getKey(), e.getValue(), e.getValue().type()));
+        ConnectorTableHandle base = JitTableHandle.base(handle);
+        JitTableHandle result = new JitTableHandle(base, jit == null ? List.of() : jit.predicates(), sources, Optional.empty());
+        return Optional.of(new ProjectionApplicationResult<>(result, newProjections, new ArrayList<>(newAssignments.values()), false));
+    }
+
+    /** The Iceberg connector's projection pushdown, keeping this connector's predicates. */
+    private Optional<ProjectionApplicationResult<ConnectorTableHandle>> iceberg(
+            ConnectorSession session, ConnectorTableHandle handle, JitTableHandle jit,
+            List<ConnectorExpression> projections, Map<String, ColumnHandle> assignments) {
+        Optional<ProjectionApplicationResult<ConnectorTableHandle>> r =
+                delegate.applyProjection(session, JitTableHandle.base(handle), projections, assignments);
+        if (r.isEmpty() || jit == null) {
+            return r;
         }
-        return Optional.of(new ProjectionApplicationResult<>(table, newProjections, newAssignments, false));
+        ProjectionApplicationResult<ConnectorTableHandle> p = r.get();
+        return Optional.of(new ProjectionApplicationResult<>(
+                new JitTableHandle(p.getHandle(), jit.predicates(), jit.sources(), Optional.empty()),
+                p.getProjections(), p.getAssignments(), p.isPrecalculateStatistics()));
     }
 
     /** One factor {@code a * column + b}; column null for the constant 1. */
-    record Factor(String column, double a, double b) {}
+    record Factor(IcebergColumnHandle column, double a, double b) {}
 
-    /** The expression as a product of affine factors over null-free DOUBLE columns, or null. */
-    private List<Factor> factors(ConnectorExpression e, Map<String, ColumnHandle> assignments) {
+    /** The expression as a product of affine factors over null-free DOUBLE base columns, or null. */
+    private static List<Factor> factors(ConnectorExpression e, Map<String, ColumnHandle> assignments, IcebergTables.Snapshot snapshot) {
         if (e instanceof Constant c && c.getValue() instanceof Number num && c.getType() instanceof DoubleType) {
             return List.of(new Factor(null, 0, num.doubleValue()));
         }
         if (e instanceof Variable v) {
-            ColumnHandle handle = assignments.get(v.getName());
-            if (handle instanceof JitColumnHandle column && column.fromTable() && column.type() instanceof DoubleType) {
-                return List.of(new Factor(column.name(), 1, 0));
+            if (assignments.get(v.getName()) instanceof IcebergColumnHandle column && column.isBaseColumn()
+                    && column.getType() instanceof DoubleType && snapshot.nullFree(column.getName())) {
+                return List.of(new Factor(column, 1, 0));
             }
             return null;
         }
@@ -261,8 +329,8 @@ final class JitMetadata implements ConnectorMetadata {
         FunctionName fn = call.getFunctionName();
         List<ConnectorExpression> args = call.getArguments();
         if (fn.equals(MULTIPLY_FUNCTION_NAME)) {
-            List<Factor> left = factors(args.get(0), assignments);
-            List<Factor> right = factors(args.get(1), assignments);
+            List<Factor> left = factors(args.get(0), assignments, snapshot);
+            List<Factor> right = factors(args.get(1), assignments, snapshot);
             if (left == null || right == null) {
                 return null;
             }
@@ -271,60 +339,73 @@ final class JitMetadata implements ConnectorMetadata {
             return all;
         }
         if (fn.equals(ADD_FUNCTION_NAME) || fn.equals(SUBTRACT_FUNCTION_NAME)) {
-            Factor left = affine(args.get(0), assignments);
-            Factor right = affine(args.get(1), assignments);
+            Factor left = affine(args.get(0), assignments, snapshot);
+            Factor right = affine(args.get(1), assignments, snapshot);
             if (left == null || right == null || (left.column() != null && right.column() != null)) {
                 return null;
             }
             double sign = fn.equals(ADD_FUNCTION_NAME) ? 1 : -1;
-            String column = left.column() != null ? left.column() : right.column();
-            double a = left.a() + sign * right.a();
-            return List.of(new Factor(column, a, left.b() + sign * right.b()));
+            IcebergColumnHandle column = left.column() != null ? left.column() : right.column();
+            return List.of(new Factor(column, left.a() + sign * right.a(), left.b() + sign * right.b()));
         }
         if (fn.equals(NEGATE_FUNCTION_NAME)) {
-            Factor inner = affine(args.get(0), assignments);
+            Factor inner = affine(args.get(0), assignments, snapshot);
             return inner == null ? null : List.of(new Factor(inner.column(), -inner.a(), -inner.b()));
         }
         if (fn.equals(CAST_FUNCTION_NAME) && args.get(0).getType() instanceof DoubleType) {
-            return factors(args.get(0), assignments);
+            return factors(args.get(0), assignments, snapshot);
         }
-        if (fn.equals(CAST_FUNCTION_NAME) && args.get(0) instanceof Constant c && c.getValue() instanceof Long l
-                && e.getType() instanceof DoubleType) {
+        if (fn.equals(CAST_FUNCTION_NAME) && args.get(0) instanceof Constant c && c.getValue() instanceof Long l && e.getType() instanceof DoubleType) {
             return List.of(new Factor(null, 0, l.doubleValue()));
         }
         return null;
     }
 
     /** The expression as one affine factor ({@code a*x+b} or a constant), or null. */
-    private Factor affine(ConnectorExpression e, Map<String, ColumnHandle> assignments) {
-        List<Factor> f = factors(e, assignments);
+    private static Factor affine(ConnectorExpression e, Map<String, ColumnHandle> assignments, IcebergTables.Snapshot snapshot) {
+        List<Factor> f = factors(e, assignments, snapshot);
         if (f == null || f.size() != 1) {
             return null;
         }
         Factor one = f.get(0);
-        // A constant factor (column null) of a + b: a constant a+b, with no slope.
         return one.column() == null ? new Factor(null, 0, one.a() + one.b()) : one;
     }
 
-    @Override
-    public Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
+    private Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
             ConnectorSession session,
             ConnectorTableHandle handle,
             List<AggregateFunction> aggregates,
             Map<String, ColumnHandle> assignments,
             List<List<ColumnHandle>> groupingSets) {
-        JitTableHandle table = (JitTableHandle) handle;
-        if (table.aggregation().isPresent() || groupingSets.size() != 1 || groupingSets.get(0).size() > 4) {
+        JitTableHandle jit = handle instanceof JitTableHandle j ? j : null;
+        if ((jit != null && jit.aggregation().isPresent()) || groupingSets.size() != 1 || groupingSets.get(0).size() > 4) {
             return Optional.empty();
         }
-        IcebergTables.Snapshot snapshot = snapshot(table);
+        ConnectorTableHandle base = JitTableHandle.base(handle);
+        IcebergTables.Snapshot snapshot = snapshot(base);
+        // The device reads every data file of the snapshot: it cannot honour Iceberg's own pruning
+        // predicates, a limit, or delete files.
+        if (snapshot == null || snapshot.deletes()) {
+            return Optional.empty();
+        }
+        IcebergTableHandle iceberg = (IcebergTableHandle) base;
+        if (!iceberg.getEnforcedPredicate().isAll() || iceberg.getLimit().isPresent()) {
+            return Optional.empty();
+        }
+        Map<String, JitColumnHandle> fileColumns = new HashMap<>();
+        for (JitColumnHandle c : snapshot.columns()) {
+            fileColumns.put(c.name(), c);
+        }
         List<JitColumnHandle> groupBy = new ArrayList<>();
         for (ColumnHandle h : groupingSets.get(0)) {
-            JitColumnHandle c = (JitColumnHandle) h;
-            if (!c.fromTable() || c.kind() == Handles.DOUBLE || c.kind() < 0 || !snapshot.nullFree(c.name())) {
+            if (!(h instanceof IcebergColumnHandle c) || !c.isBaseColumn() || !snapshot.nullFree(c.getName())) {
                 return Optional.empty();
             }
-            groupBy.add(c);
+            JitColumnHandle column = fileColumns.get(c.getName());
+            if (column == null || column.kind() == Handles.DOUBLE || column.kind() < 0) {
+                return Optional.empty();
+            }
+            groupBy.add(column);
         }
         List<JitColumnHandle> outputs = new ArrayList<>();
         List<ConnectorExpression> projections = new ArrayList<>();
@@ -340,21 +421,28 @@ final class JitMetadata implements ConnectorMetadata {
                 if (f.getArguments().size() != 1 || !(f.getArguments().get(0) instanceof Variable v)) {
                     return Optional.empty();
                 }
-                JitColumnHandle c = (JitColumnHandle) assignments.get(v.getName());
-                boolean value = c.type() instanceof DoubleType && (!c.fromTable() || snapshot.nullFree(c.name()));
-                boolean counted = fn.equals("count") && (!c.fromTable() || snapshot.nullFree(c.name()));
-                if (!value && !counted) {
+                ColumnHandle h = assignments.get(v.getName());
+                JitColumnHandle c;
+                if (h instanceof JitColumnHandle own) {
+                    c = own;
+                } else if (h instanceof IcebergColumnHandle col && col.isBaseColumn() && snapshot.nullFree(col.getName())
+                        && fileColumns.containsKey(col.getName())) {
+                    c = fileColumns.get(col.getName());
+                } else {
+                    return Optional.empty();
+                }
+                boolean value = c.type() instanceof DoubleType;
+                if (!value && !fn.equals("count")) {
                     return Optional.empty();
                 }
                 argument = Optional.of(c);
             }
             Type output = f.getOutputType();
-            boolean ok =
-                    switch (fn) {
-                        case "sum", "avg" -> argument.isPresent() && output instanceof DoubleType;
-                        case "count" -> output instanceof BigintType;
-                        default -> false;
-                    };
+            boolean ok = switch (fn) {
+                case "sum", "avg" -> argument.isPresent() && output instanceof DoubleType;
+                case "count" -> output instanceof BigintType;
+                default -> false;
+            };
             if (!ok) {
                 return Optional.empty();
             }
@@ -364,13 +452,16 @@ final class JitMetadata implements ConnectorMetadata {
             projections.add(new Variable(name, output));
             newAssignments.add(new Assignment(name, agg, output));
         }
-        Map<ColumnHandle, ColumnHandle> grouping = new HashMap<>();
-        for (JitColumnHandle c : groupBy) {
-            grouping.put(c, c);
+        // count(*) alone over the whole table: Iceberg answers it from the manifests.
+        if (groupBy.isEmpty() && (jit == null || jit.predicates().isEmpty())
+                && aggregates.stream().allMatch(f -> f.getFunctionName().equals("count") && f.getArguments().isEmpty())) {
+            return Optional.empty();
         }
-        JitTableHandle aggregated =
-                new JitTableHandle(table.schema(), table.table(), table.metadataLocation(), table.predicates(),
-                        Optional.of(new JitAggregation(groupBy, outputs)));
+        // The group keys stay the scan's Iceberg columns (no new handles); the page source finds them
+        // among the aggregation's group-by by name.
+        Map<ColumnHandle, ColumnHandle> grouping = Map.of();
+        JitTableHandle aggregated = new JitTableHandle(base, jit == null ? List.of() : jit.predicates(),
+                jit == null ? Map.of() : jit.sources(), Optional.of(new JitAggregation(groupBy, outputs)));
         return Optional.of(new AggregationApplicationResult<>(aggregated, projections, newAssignments, grouping, false));
     }
 }

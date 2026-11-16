@@ -33,24 +33,37 @@
       <version>2.22</version>
       <scope>provided</scope>
     </dependency>
+    <!-- The plugin directory is the Iceberg plugin's own jars plus this one (scripts/deploy.sh), so
+         Trino's Iceberg connector and its dependencies are provided at run time, at these versions. -->
+    <dependency>
+      <groupId>io.trino</groupId>
+      <artifactId>trino-iceberg</artifactId>
+      <version>${trino.version}</version>
+      <scope>provided</scope>
+      <exclusions>
+        <exclusion>
+          <groupId>*</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
     <dependency>
       <groupId>org.apache.iceberg</groupId>
       <artifactId>iceberg-core</artifactId>
       <version>${iceberg.version}</version>
-      <exclusions>
-        <exclusion>
-          <groupId>com.fasterxml.jackson.core</groupId>
-          <artifactId>jackson-annotations</artifactId>
-        </exclusion>
-      </exclusions>
+      <scope>provided</scope>
     </dependency>
-    <!-- Trino's JSON codec optimizes handle creators with Blackbird, whose generated code
-         resolves Blackbird's classes through the plugin's class loader: plugins bundle it. -->
     <dependency>
-      <groupId>com.fasterxml.jackson.module</groupId>
-      <artifactId>jackson-module-blackbird</artifactId>
-      <version>2.22.3</version>
-      <scope>runtime</scope>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-api</artifactId>
+      <version>${iceberg.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.airlift</groupId>
+      <artifactId>units</artifactId>
+      <version>1.10</version>
+      <scope>provided</scope>
     </dependency>
   </dependencies>
   <build>

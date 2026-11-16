@@ -123,12 +123,22 @@ final class JitPageSource implements ConnectorPageSource {
         boolean global = aggregation.groupBy().isEmpty();
         int positions = global ? 1 : groups;
         List<Block> blocks = new ArrayList<>();
+        List<String> groupNames = aggregation.groupBy().stream().map(JitColumnHandle::name).toList();
         for (ColumnHandle handle : requested) {
-            JitColumnHandle column = (JitColumnHandle) handle;
-            Type type = column.type();
+            // A group key is the scan's Iceberg column; an aggregate is this connector's column.
+            JitColumnHandle column = handle instanceof JitColumnHandle own ? own : null;
+            Type type;
+            int k;
+            if (column == null) {
+                io.trino.plugin.iceberg.IcebergColumnHandle iceberg = (io.trino.plugin.iceberg.IcebergColumnHandle) handle;
+                type = iceberg.getType();
+                k = groupNames.indexOf(iceberg.getName());
+            } else {
+                type = column.type();
+                k = aggregation.groupBy().indexOf(column);
+            }
             BlockBuilder builder = type.createBlockBuilder(null, positions);
-            int k = aggregation.groupBy().indexOf(column);
-            int agg = aggregation.aggregates().indexOf(column);
+            int agg = column == null ? -1 : aggregation.aggregates().indexOf(column);
             for (int g = 0; g < positions; g++) {
                 if (k >= 0) {
                     long key = groupKeys[k][g];
