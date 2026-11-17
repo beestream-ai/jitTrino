@@ -97,6 +97,10 @@ final class JitConnector implements InvocationHandler {
         public ConnectorSplitSource getSplits(
                 ConnectorTransactionHandle transaction, ConnectorSession session, ConnectorTableHandle table,
                 Set<ColumnHandle> columns, Constraint constraint) {
+            if (table instanceof JitJoinHandle join) {
+                io.trino.plugin.iceberg.IcebergTableHandle probe = (io.trino.plugin.iceberg.IcebergTableHandle) join.probe().base();
+                return new FixedSplitSource(new JitSplit(probe.getSchemaTableName().toString(), ""));
+            }
             if (table instanceof JitTableHandle jit) {
                 if (jit.aggregation().isPresent()) {
                     io.trino.plugin.iceberg.IcebergTableHandle base = (io.trino.plugin.iceberg.IcebergTableHandle) jit.base();
@@ -149,6 +153,9 @@ final class JitConnector implements InvocationHandler {
                 ConnectorTransactionHandle transaction, ConnectorSession session, ConnectorSplit split,
                 ConnectorTableHandle table, Optional<ConnectorTableCredentials> credentials,
                 List<ColumnHandle> columns, DynamicFilter dynamicFilter, MemoryContext memory) {
+            if (table instanceof JitJoinHandle join) {
+                return new JitJoinPageSource(join, tables, columns);
+            }
             if (!(table instanceof JitTableHandle jit)) {
                 return scan(transaction, session, split, table, credentials, columns, dynamicFilter, memory);
             }

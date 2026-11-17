@@ -134,10 +134,9 @@ final class Kernels {
      * ordered by group; a group's bounds are a range, a clause's ranges ({@code group >> 16}) its
      * alternatives.
      */
-    static int passes(int i, int cap, IntArray params, IntArray colKind, IntArray colSlot, IntArray pred, DoubleArray predConst,
+    static int passes(int i, int cap, int preds, IntArray colKind, IntArray colSlot, IntArray pred, DoubleArray predConst,
             LongArray predBits, IntArray ints, LongArray longs, DoubleArray doubles) {
         int pass = 1;
-        int preds = params.get(P_PREDS);
         int clause = -1;
         int clauseOk = 0;
         int group = -1;
@@ -269,7 +268,7 @@ final class Kernels {
             int nValues = params.get(P_VALUES);
             int total = DENSE_BLOCKS * DENSE_THREADS;
             for (int i = context.globalIdx; i < rows; i += total) {
-                if (passes(i, cap, params, colKind, colSlot, pred, predConst, predBits, ints, longs, doubles) == 1) {
+                if (passes(i, cap, params.get(P_PREDS), colKind, colSlot, pred, predConst, predBits, ints, longs, doubles) == 1) {
                     int group = 0;
                     for (int k = 0; k < nKeys; k++) {
                         group = group + codes.get(keyString.get(k) * cap + i) * keyMult.get(k);
@@ -315,7 +314,7 @@ final class Kernels {
         if (j < params.get(P_CHUNK_ROWS) && params.get(P_MODE) == HASHED) {
             int cap = params.get(P_CAP);
             int i = params.get(P_OFFSET) + j;
-            int pass = passes(i, cap, params, colKind, colSlot, pred, predConst, predBits, ints, longs, doubles);
+            int pass = passes(i, cap, params.get(P_PREDS), colKind, colSlot, pred, predConst, predBits, ints, longs, doubles);
             int nKeys = params.get(P_KEYS);
             for (int k = 0; k < nKeys; k++) {
                 int c = keyCol.get(k);

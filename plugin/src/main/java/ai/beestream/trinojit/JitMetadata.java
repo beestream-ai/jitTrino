@@ -117,6 +117,11 @@ final class JitMetadata implements InvocationHandler {
             return applyProjection((ConnectorSession) args[0], (ConnectorTableHandle) args[1],
                     (List<ConnectorExpression>) args[2], (Map<String, ColumnHandle>) args[3]);
         }
+        if (name.equals("applyJoin") && arity == 8) {
+            return applyJoin((ConnectorSession) args[0], (io.trino.spi.connector.JoinType) args[1], (ConnectorTableHandle) args[2],
+                    (ConnectorTableHandle) args[3], (ConnectorExpression) args[4], (Map<String, ColumnHandle>) args[5],
+                    (Map<String, ColumnHandle>) args[6], (io.trino.spi.connector.JoinStatistics) args[7]);
+        }
         if (name.equals("applyAggregation") && arity == 5) {
             return applyAggregation((ConnectorSession) args[0], (ConnectorTableHandle) args[1],
                     (List<AggregateFunction>) args[2], (Map<String, ColumnHandle>) args[3], (List<List<ColumnHandle>>) args[4]);
@@ -126,6 +131,13 @@ final class JitMetadata implements InvocationHandler {
         }
         if (name.equals("getColumnMetadata") && arity == 3 && args[2] instanceof JitColumnHandle column) {
             return new ColumnMetadata(column.name(), column.type());
+        }
+        if (hasJoinHandle(args)) {
+            return joinCall(method, args);
+        }
+        if (name.equals("getTableStatistics") && arity == 2 && args[1] instanceof JitTableHandle jit && jit.aggregation().isEmpty()
+                && !jit.predicates().isEmpty()) {
+            return filteredStatistics((ConnectorSession) args[0], jit);
         }
         if (name.equals("getTableProperties") && arity == 2 && args[1] instanceof JitTableHandle jit && jit.aggregation().isPresent()) {
             return new ConnectorTableProperties();
@@ -143,10 +155,109 @@ final class JitMetadata implements InvocationHandler {
         }
     }
 
+    /**
+     * The Iceberg table's statistics with the row count scaled by this connector's predicates, which
+     * the plan no longer holds as a filter: each clause's ranges as fractions of the column's range
+     * (uniformly), an equality as one distinct value, a string clause as half the rows.
+     */
+    private io.trino.spi.statistics.TableStatistics filteredStatistics(ConnectorSession session, JitTableHandle jit) {
+        io.trino.spi.statistics.TableStatistics stats = delegate.getTableStatistics(session, jit.base());
+        if (stats.getRowCount().isUnknown()) {
+            return stats;
+        }
+        double fraction = 1;
+        IcebergTables.Snapshot snapshot = snapshot(jit.base());
+        List<JitPredicate> predicates = jit.predicates();
+        for (int p = 0; p < predicates.size(); ) {
+            int clause = predicates.get(p).clause();
+            io.trino.spi.statistics.ColumnStatistics column = stats.getColumnStatistics().get(jit.sources().get(predicates.get(p).column()));
+            double clauseFraction = 0;
+            while (p < predicates.size() && predicates.get(p).clause() == clause) {
+                int group = predicates.get(p).group();
+                double low = Double.NEGATIVE_INFINITY;
+                double high = Double.POSITIVE_INFINITY;
+                boolean equality = false;
+                boolean string = false;
+                for (; p < predicates.size() && predicates.get(p).group() == group; p++) {
+                    JitPredicate bound = predicates.get(p);
+                    string |= (bound.op() & UNSIGNED) != 0;
+                    switch (bound.op() & ~UNSIGNED) {
+                        case EQ -> equality = true;
+                        case GT, GE -> low = Math.max(low, bound.constant());
+                        case LT, LE -> high = Math.min(high, bound.constant());
+                        default -> {
+                        }
+                    }
+                }
+                double[] range = snapshot == null ? null : snapshot.range(predicates.get(p - 1).column());
+                double f;
+                if (string || range == null) {
+                    f = 0.5;
+                } else if (equality) {
+                    io.trino.spi.statistics.Estimate distinct = column == null ? io.trino.spi.statistics.Estimate.unknown() : column.getDistinctValuesCount();
+                    f = distinct.isUnknown() || distinct.getValue() < 1 ? 0.1 : 1 / distinct.getValue();
+                } else {
+                    double min = range[0];
+                    double max = range[1];
+                    double width = max - min;
+                    f = width <= 0 ? 1 : Math.max(0, Math.min(max, high) - Math.max(min, low)) / width;
+                }
+                clauseFraction += f;
+            }
+            fraction *= Math.min(1, clauseFraction);
+        }
+        io.trino.spi.statistics.TableStatistics.Builder builder = io.trino.spi.statistics.TableStatistics.builder()
+                .setRowCount(io.trino.spi.statistics.Estimate.of(stats.getRowCount().getValue() * fraction));
+        stats.getColumnStatistics().forEach(builder::setColumnStatistics);
+        return builder.build();
+    }
+
+    private static boolean hasJoinHandle(Object[] args) {
+        if (args != null) {
+            for (Object arg : args) {
+                if (arg instanceof JitJoinHandle) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * A call on a join this connector answers: no properties or statistics, and no further pushdown
+     * besides projections; anything else as on the probe table.
+     */
+    private Object joinCall(Method method, Object[] args) throws Throwable {
+        switch (method.getName()) {
+            case "getTableProperties" -> {
+                return new ConnectorTableProperties();
+            }
+            case "getTableStatistics" -> {
+                return io.trino.spi.statistics.TableStatistics.empty();
+            }
+            default -> {
+            }
+        }
+        if (method.getReturnType() == Optional.class) {
+            return Optional.empty();
+        }
+        Object[] unwrapped = args.clone();
+        for (int i = 0; i < unwrapped.length; i++) {
+            if (unwrapped[i] instanceof JitJoinHandle join) {
+                unwrapped[i] = join.probe().base();
+            }
+        }
+        try {
+            return method.invoke(delegate, unwrapped);
+        } catch (InvocationTargetException e) {
+            throw e.getCause();
+        }
+    }
+
     private static boolean hasJitHandle(Object[] args) {
         if (args != null) {
             for (Object arg : args) {
-                if (arg instanceof JitTableHandle) {
+                if (arg instanceof JitTableHandle || arg instanceof JitJoinHandle) {
                     return true;
                 }
             }
@@ -168,6 +279,9 @@ final class JitMetadata implements InvocationHandler {
 
     private Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(
             ConnectorSession session, ConnectorTableHandle handle, Constraint constraint) {
+        if (handle instanceof JitJoinHandle) {
+            return Optional.empty();
+        }
         JitTableHandle jit = handle instanceof JitTableHandle j ? j : null;
         if (jit != null && jit.aggregation().isPresent()) {
             return Optional.empty();
@@ -281,9 +395,17 @@ final class JitMetadata implements InvocationHandler {
             return null;
         }
         boolean held = snapshot.columns().stream().anyMatch(x -> x.name().equals(column.getName()) && x.kind() == Handles.PACKED_STRING);
-        byte[] pattern = slice.getBytes();
+        return held ? prefixBounds(column.getName(), slice.getBytes(), clause << 16) : null;
+    }
+
+    /**
+     * The pattern {@code 'prefix%'}, with no other wildcard, as bounds of one range over a packed
+     * string column: {@code >= prefix AND < next}, {@code next} the smallest string after every
+     * string with the prefix; else null.
+     */
+    private static List<JitPredicate> prefixBounds(String column, byte[] pattern, int group) {
         int n = pattern.length - 1;
-        if (!held || n < 1 || n > 8 || pattern[n] != '%') {
+        if (n < 1 || n > 8 || pattern[n] != '%') {
             return null;
         }
         for (int i = 0; i < n; i++) {
@@ -292,9 +414,8 @@ final class JitMetadata implements InvocationHandler {
             }
         }
         byte[] prefix = java.util.Arrays.copyOf(pattern, n);
-        int group = clause << 16;
         List<JitPredicate> out = new ArrayList<>();
-        out.add(new JitPredicate(column.getName(), group, GE | UNSIGNED, 0, pack(prefix, 0, n)));
+        out.add(new JitPredicate(column, group, GE | UNSIGNED, 0, pack(prefix, 0, n)));
         // The next string: the last byte below 0xFF incremented, the bytes after it dropped.
         int last = n - 1;
         while (last >= 0 && (prefix[last] & 0xFF) == 0xFF) {
@@ -303,7 +424,7 @@ final class JitMetadata implements InvocationHandler {
         if (last >= 0) {
             byte[] next = java.util.Arrays.copyOf(prefix, last + 1);
             next[last]++;
-            out.add(new JitPredicate(column.getName(), group, LT | UNSIGNED, 0, pack(next, 0, next.length)));
+            out.add(new JitPredicate(column, group, LT | UNSIGNED, 0, pack(next, 0, next.length)));
         }
         return out;
     }
@@ -451,6 +572,9 @@ final class JitMetadata implements InvocationHandler {
             ConnectorTableHandle handle,
             List<ConnectorExpression> projections,
             Map<String, ColumnHandle> assignments) {
+        if (handle instanceof JitJoinHandle join) {
+            return joinProjection(join, projections, assignments);
+        }
         JitTableHandle jit = handle instanceof JitTableHandle j ? j : null;
         if (jit != null && jit.aggregation().isPresent()) {
             return Optional.empty();
@@ -472,7 +596,9 @@ final class JitMetadata implements InvocationHandler {
                 newProjections.add(v);
                 continue;
             }
-            List<Factor> factors = snapshot == null ? null : factors(projection, assignments, snapshot);
+            IcebergTables.Snapshot held = snapshot;
+            List<Factor> factors = snapshot == null ? null : factors(projection, assignments, h -> h instanceof IcebergColumnHandle c
+                    && c.isBaseColumn() && c.getType() instanceof DoubleType && held.nullFree(c.getName()) ? c.getName() : null);
             if (factors == null || factors.size() > FACTORS || !(projection.getType() instanceof DoubleType)) {
                 if (ownColumns) {
                     return Optional.empty();
@@ -483,16 +609,16 @@ final class JitMetadata implements InvocationHandler {
             List<Double> a = new ArrayList<>();
             List<Double> b = new ArrayList<>();
             for (Factor f : factors) {
-                cols.add(f.column() == null ? null : f.column().getName());
+                cols.add(f.name());
                 a.add(f.a());
                 b.add(f.b());
                 if (f.column() != null) {
-                    sources.put(f.column().getName(), f.column());
+                    sources.put(f.name(), f.column());
                 }
             }
             String name = "expr$" + n++ + "$" + Integer.toHexString(projection.toString().hashCode());
             JitColumnHandle expr =
-                    new JitColumnHandle(name, DoubleType.DOUBLE, -1, Handles.DOUBLE, Optional.of(new JitExpression(cols, a, b)), Optional.empty());
+                    new JitColumnHandle(name, DoubleType.DOUBLE, -1, Handles.DOUBLE, Optional.of(new JitExpression(cols, a, b, List.of())), Optional.empty());
             newAssignments.put(name, new Assignment(name, expr, DoubleType.DOUBLE));
             newProjections.add(new Variable(name, DoubleType.DOUBLE));
             pushed = true;
@@ -520,20 +646,22 @@ final class JitMetadata implements InvocationHandler {
                 p.getProjections(), p.getAssignments(), p.isPrecalculateStatistics()));
     }
 
-    /** One factor {@code a * column + b}; column null for the constant 1. */
-    record Factor(IcebergColumnHandle column, double a, double b) {}
+    /** One factor {@code a * column + b}; column and name null for the constant 1. */
+    record Factor(ColumnHandle column, String name, double a, double b) {}
 
-    /** The expression as a product of affine factors over null-free DOUBLE base columns, or null. */
-    private static List<Factor> factors(ConnectorExpression e, Map<String, ColumnHandle> assignments, IcebergTables.Snapshot snapshot) {
+    /**
+     * The expression as a product of affine factors over columns {@code resolve} names (null for a
+     * column it does not take), or null.
+     */
+    private static List<Factor> factors(ConnectorExpression e, Map<String, ColumnHandle> assignments,
+            java.util.function.Function<ColumnHandle, String> resolve) {
         if (e instanceof Constant c && c.getValue() instanceof Number num && c.getType() instanceof DoubleType) {
-            return List.of(new Factor(null, 0, num.doubleValue()));
+            return List.of(new Factor(null, null, 0, num.doubleValue()));
         }
         if (e instanceof Variable v) {
-            if (assignments.get(v.getName()) instanceof IcebergColumnHandle column && column.isBaseColumn()
-                    && column.getType() instanceof DoubleType && snapshot.nullFree(column.getName())) {
-                return List.of(new Factor(column, 1, 0));
-            }
-            return null;
+            ColumnHandle column = assignments.get(v.getName());
+            String name = column == null ? null : resolve.apply(column);
+            return name == null ? null : List.of(new Factor(column, name, 1, 0));
         }
         if (!(e instanceof Call call)) {
             return null;
@@ -541,8 +669,8 @@ final class JitMetadata implements InvocationHandler {
         FunctionName fn = call.getFunctionName();
         List<ConnectorExpression> args = call.getArguments();
         if (fn.equals(MULTIPLY_FUNCTION_NAME)) {
-            List<Factor> left = factors(args.get(0), assignments, snapshot);
-            List<Factor> right = factors(args.get(1), assignments, snapshot);
+            List<Factor> left = factors(args.get(0), assignments, resolve);
+            List<Factor> right = factors(args.get(1), assignments, resolve);
             if (left == null || right == null) {
                 return null;
             }
@@ -551,36 +679,37 @@ final class JitMetadata implements InvocationHandler {
             return all;
         }
         if (fn.equals(ADD_FUNCTION_NAME) || fn.equals(SUBTRACT_FUNCTION_NAME)) {
-            Factor left = affine(args.get(0), assignments, snapshot);
-            Factor right = affine(args.get(1), assignments, snapshot);
+            Factor left = affine(args.get(0), assignments, resolve);
+            Factor right = affine(args.get(1), assignments, resolve);
             if (left == null || right == null || (left.column() != null && right.column() != null)) {
                 return null;
             }
             double sign = fn.equals(ADD_FUNCTION_NAME) ? 1 : -1;
-            IcebergColumnHandle column = left.column() != null ? left.column() : right.column();
-            return List.of(new Factor(column, left.a() + sign * right.a(), left.b() + sign * right.b()));
+            Factor col = left.column() != null ? left : right;
+            return List.of(new Factor(col.column(), col.name(), left.a() + sign * right.a(), left.b() + sign * right.b()));
         }
         if (fn.equals(NEGATE_FUNCTION_NAME)) {
-            Factor inner = affine(args.get(0), assignments, snapshot);
-            return inner == null ? null : List.of(new Factor(inner.column(), -inner.a(), -inner.b()));
+            Factor inner = affine(args.get(0), assignments, resolve);
+            return inner == null ? null : List.of(new Factor(inner.column(), inner.name(), -inner.a(), -inner.b()));
         }
         if (fn.equals(CAST_FUNCTION_NAME) && args.get(0).getType() instanceof DoubleType) {
-            return factors(args.get(0), assignments, snapshot);
+            return factors(args.get(0), assignments, resolve);
         }
         if (fn.equals(CAST_FUNCTION_NAME) && args.get(0) instanceof Constant c && c.getValue() instanceof Long l && e.getType() instanceof DoubleType) {
-            return List.of(new Factor(null, 0, l.doubleValue()));
+            return List.of(new Factor(null, null, 0, l.doubleValue()));
         }
         return null;
     }
 
     /** The expression as one affine factor ({@code a*x+b} or a constant), or null. */
-    private static Factor affine(ConnectorExpression e, Map<String, ColumnHandle> assignments, IcebergTables.Snapshot snapshot) {
-        List<Factor> f = factors(e, assignments, snapshot);
+    private static Factor affine(ConnectorExpression e, Map<String, ColumnHandle> assignments,
+            java.util.function.Function<ColumnHandle, String> resolve) {
+        List<Factor> f = factors(e, assignments, resolve);
         if (f == null || f.size() != 1) {
             return null;
         }
         Factor one = f.get(0);
-        return one.column() == null ? new Factor(null, 0, one.a() + one.b()) : one;
+        return one.column() == null ? new Factor(null, null, 0, one.a() + one.b()) : one;
     }
 
     /** Snapshot and string column to whether all its values fit in 8 bytes: decided once, on the device. */
@@ -605,12 +734,223 @@ final class JitMetadata implements InvocationHandler {
         });
     }
 
+    /** Join output rows above which the join stays with Trino: its outputs come back to the host. */
+    static final long MAX_JOIN_ROWS = 8_000_000;
+
+    /** Snapshot and key column to whether its values are unique: decided once, on the device. */
+    private static final Map<String, Boolean> UNIQUE = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * An inner join on one equality of integer columns, of two tables the device can read: answered
+     * on the device when one side's keys are unique (that side builds, the other probes) and Trino
+     * estimates at most {@link #MAX_JOIN_ROWS} rows.
+     */
+    private Optional<io.trino.spi.connector.JoinApplicationResult<ConnectorTableHandle>> applyJoin(
+            ConnectorSession session, io.trino.spi.connector.JoinType type, ConnectorTableHandle left, ConnectorTableHandle right,
+            ConnectorExpression condition, Map<String, ColumnHandle> leftAssignments, Map<String, ColumnHandle> rightAssignments,
+            io.trino.spi.connector.JoinStatistics statistics) {
+        LOG.debug("applyJoin %s %s rows=%s left=%s right=%s", type, condition, statistics.getJoinStatistics().map(io.trino.spi.connector.BasicRelationStatistics::getRowCount), statistics.getLeftStatistics().map(io.trino.spi.connector.BasicRelationStatistics::getRowCount), statistics.getRightStatistics().map(io.trino.spi.connector.BasicRelationStatistics::getRowCount));
+        if (type != io.trino.spi.connector.JoinType.INNER || !(condition instanceof Call eq)
+                || !eq.getFunctionName().equals(io.trino.spi.expression.StandardFunctions.EQUAL_OPERATOR_FUNCTION_NAME)
+                || !(eq.getArguments().get(0) instanceof Variable x) || !(eq.getArguments().get(1) instanceof Variable y)) {
+            return Optional.empty();
+        }
+        ColumnHandle leftKey = leftAssignments.containsKey(x.getName()) ? leftAssignments.get(x.getName()) : leftAssignments.get(y.getName());
+        ColumnHandle rightKey = rightAssignments.containsKey(y.getName()) ? rightAssignments.get(y.getName()) : rightAssignments.get(x.getName());
+        Optional<Double> rows = statistics.getJoinStatistics().map(io.trino.spi.connector.BasicRelationStatistics::getRowCount);
+        if (leftKey == null || rightKey == null || rows.isEmpty() || rows.get() > MAX_JOIN_ROWS) {
+            return Optional.empty();
+        }
+        JitTableHandle l = joinSide(left);
+        JitTableHandle r = joinSide(right);
+        IcebergTables.Snapshot ls = l == null ? null : snapshot(l.base());
+        IcebergTables.Snapshot rs = r == null ? null : snapshot(r.base());
+        if (ls == null || rs == null || ls.deletes() || rs.deletes()) {
+            return Optional.empty();
+        }
+        JitColumnHandle lk = joinColumn(leftKey, ls);
+        JitColumnHandle rk = joinColumn(rightKey, rs);
+        if (lk == null || rk == null || lk.kind() == Handles.DOUBLE || lk.kind() == Handles.PACKED_STRING
+                || rk.kind() == Handles.DOUBLE || rk.kind() == Handles.PACKED_STRING) {
+            return Optional.empty();
+        }
+        for (ColumnHandle h : leftAssignments.values()) {
+            if (joinColumn(h, ls) == null) {
+                return Optional.empty();
+            }
+        }
+        for (ColumnHandle h : rightAssignments.values()) {
+            if (joinColumn(h, rs) == null) {
+                return Optional.empty();
+            }
+        }
+        // The side with unique keys builds; the smaller is tried first.
+        boolean leftBuilds;
+        if (ls.rows() <= rs.rows() && unique(ls, lk)) {
+            leftBuilds = true;
+        } else if (unique(rs, rk)) {
+            leftBuilds = false;
+        } else if (ls.rows() > rs.rows() && unique(ls, lk)) {
+            leftBuilds = true;
+        } else {
+            return Optional.empty();
+        }
+        // The probe side's strings come back packed: a column of longer values stays with Trino.
+        Map<String, ColumnHandle> probeAssignments = leftBuilds ? rightAssignments : leftAssignments;
+        IcebergTables.Snapshot probeSnapshot = leftBuilds ? rs : ls;
+        for (ColumnHandle h : probeAssignments.values()) {
+            JitColumnHandle column = joinColumn(h, probeSnapshot);
+            if (column.kind() == Handles.PACKED_STRING && !fitsInKey(probeSnapshot, column)) {
+                return Optional.empty();
+            }
+        }
+        Map<ColumnHandle, ColumnHandle> leftColumns = renamed(session, l.base(), ls, leftBuilds ? JitJoinHandle.BUILD : JitJoinHandle.PROBE);
+        Map<ColumnHandle, ColumnHandle> rightColumns = renamed(session, r.base(), rs, leftBuilds ? JitJoinHandle.PROBE : JitJoinHandle.BUILD);
+        JitJoinHandle join = leftBuilds ? new JitJoinHandle(r, l, rk.name(), lk.name()) : new JitJoinHandle(l, r, lk.name(), rk.name());
+        return Optional.of(new io.trino.spi.connector.JoinApplicationResult<>(join, leftColumns, rightColumns, false));
+    }
+
+    /** A join side: a table the device reads whole, with this connector's predicates at most; else null. */
+    private JitTableHandle joinSide(ConnectorTableHandle handle) {
+        JitTableHandle jit = handle instanceof JitTableHandle j ? j
+                : handle instanceof IcebergTableHandle ? new JitTableHandle(handle, List.of(), Map.of(), Optional.empty()) : null;
+        if (jit == null || jit.aggregation().isPresent() || !(jit.base() instanceof IcebergTableHandle iceberg)
+                || !iceberg.getEnforcedPredicate().isAll() || iceberg.getLimit().isPresent()) {
+            return null;
+        }
+        return jit;
+    }
+
+    /** The column a join reads: a null-free base column the device holds; else null. */
+    private static JitColumnHandle joinColumn(ColumnHandle handle, IcebergTables.Snapshot snapshot) {
+        if (!(handle instanceof IcebergColumnHandle c) || !c.isBaseColumn() || !snapshot.nullFree(c.getName())) {
+            return null;
+        }
+        for (JitColumnHandle column : snapshot.columns()) {
+            if (column.name().equals(c.getName()) && column.kind() >= 0) {
+                return column;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Every column of a join side as the join's: Trino maps all of a table's columns, hidden ones
+     * included. One the device cannot read keeps kind -1; the scan never asks for it, since the
+     * join was taken only when every column the scan reads is readable.
+     */
+    private Map<ColumnHandle, ColumnHandle> renamed(ConnectorSession session, ConnectorTableHandle base, IcebergTables.Snapshot snapshot, String side) {
+        Map<ColumnHandle, ColumnHandle> out = new HashMap<>();
+        for (ColumnHandle h : delegate.getColumnHandles(session, base).values()) {
+            JitColumnHandle column = joinColumn(h, snapshot);
+            if (column != null) {
+                out.put(h, JitColumnHandle.base(side + column.name(), ((IcebergColumnHandle) h).getType(), column.fileIndex(), column.kind()));
+            } else {
+                Type type = delegate.getColumnMetadata(session, base, h).getType();
+                out.put(h, JitColumnHandle.base(side + "?" + h, type, -1, -1));
+            }
+        }
+        return out;
+    }
+
+    /** Whether a key column's values are all distinct. A failed check is a no. */
+    private static boolean unique(IcebergTables.Snapshot snapshot, JitColumnHandle column) {
+        return UNIQUE.computeIfAbsent(snapshot.metadataLocation() + "#" + column.name(), key -> {
+            Map<String, Object> request = new HashMap<>();
+            request.put("op", "unique");
+            request.put("table", snapshot.metadataLocation());
+            request.put("files", snapshot.files());
+            request.put("rows", snapshot.rows());
+            request.put("columns", List.of(new int[] {column.fileIndex(), column.kind()}));
+            request.put("chars", 1L << 20);
+            try {
+                return (Boolean) EngineBridge.engine().apply(request).get("unique");
+            } catch (RuntimeException e) {
+                LOG.warn(e, "Join key %s stays with Trino: the device could not check its values", column.name());
+                return false;
+            }
+        });
+    }
+
+    /**
+     * Projections over a join: products of affine factors of DOUBLE columns and prefix LIKEs of
+     * packed string columns become columns the device computes; any other expression is returned
+     * for Trino to compute.
+     */
+    private Optional<ProjectionApplicationResult<ConnectorTableHandle>> joinProjection(
+            JitJoinHandle join, List<ConnectorExpression> projections, Map<String, ColumnHandle> assignments) {
+        List<ConnectorExpression> newProjections = new ArrayList<>();
+        Map<String, Assignment> newAssignments = new LinkedHashMap<>();
+        boolean pushed = false;
+        int n = 0;
+        // An expression projected twice is computed once.
+        Map<String, JitColumnHandle> done = new HashMap<>();
+        for (ConnectorExpression projection : projections) {
+            String name = "jexpr$" + n++ + "$" + Integer.toHexString(projection.toString().hashCode());
+            JitColumnHandle computed = done.get(projection.toString());
+            if (computed != null) {
+                newProjections.add(new Variable(computed.name(), computed.type()));
+                continue;
+            }
+            if (!(projection instanceof Variable)) {
+                List<Factor> factors = factors(projection, assignments,
+                        h -> h instanceof JitColumnHandle c && c.fromTable() && c.type() instanceof DoubleType ? c.name() : null);
+                if (factors != null && factors.size() <= FACTORS && projection.getType() instanceof DoubleType) {
+                    computed = new JitColumnHandle(name, DoubleType.DOUBLE, -1, Handles.DOUBLE, Optional.of(new JitExpression(
+                            factors.stream().map(Factor::name).toList(), factors.stream().map(Factor::a).toList(),
+                            factors.stream().map(Factor::b).toList(), List.of())), Optional.empty());
+                } else if (projection instanceof Call like && like.getFunctionName().equals(LIKE_FUNCTION_NAME) && like.getArguments().size() == 2
+                        && like.getArguments().get(0) instanceof Variable v && assignments.get(v.getName()) instanceof JitColumnHandle c
+                        && c.fromTable() && c.kind() == Handles.PACKED_STRING && like.getArguments().get(1) instanceof Constant k
+                        && k.getValue() instanceof io.airlift.slice.Slice pattern) {
+                    List<JitPredicate> bounds = prefixBounds(c.name(), pattern.getBytes(), 0);
+                    if (bounds != null) {
+                        computed = new JitColumnHandle(name, io.trino.spi.type.BooleanType.BOOLEAN, -1, -1,
+                                Optional.of(new JitExpression(List.of(), List.of(), List.of(), bounds)), Optional.empty());
+                    }
+                }
+            }
+            if (computed != null) {
+                done.put(projection.toString(), computed);
+                newAssignments.put(name, new Assignment(name, computed, computed.type()));
+                newProjections.add(new Variable(name, computed.type()));
+                pushed = true;
+                continue;
+            }
+            // Trino computes it, over the join's columns.
+            java.util.Set<String> used = new java.util.LinkedHashSet<>();
+            variables(projection, used);
+            for (String v : used) {
+                ColumnHandle column = assignments.get(v);
+                newAssignments.putIfAbsent(v, new Assignment(v, column, ((JitColumnHandle) column).type()));
+            }
+            newProjections.add(projection);
+        }
+        if (!pushed) {
+            return Optional.empty();
+        }
+        return Optional.of(new ProjectionApplicationResult<>(join, newProjections, new ArrayList<>(newAssignments.values()), false));
+    }
+
+    private static void variables(ConnectorExpression e, java.util.Set<String> out) {
+        if (e instanceof Variable v) {
+            out.add(v.getName());
+            return;
+        }
+        for (ConnectorExpression child : e.getChildren()) {
+            variables(child, out);
+        }
+    }
+
     private Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
             ConnectorSession session,
             ConnectorTableHandle handle,
             List<AggregateFunction> aggregates,
             Map<String, ColumnHandle> assignments,
             List<List<ColumnHandle>> groupingSets) {
+        if (handle instanceof JitJoinHandle) {
+            return Optional.empty();
+        }
         JitTableHandle jit = handle instanceof JitTableHandle j ? j : null;
         if ((jit != null && jit.aggregation().isPresent()) || groupingSets.size() != 1 || groupingSets.get(0).size() > 4) {
             return Optional.empty();

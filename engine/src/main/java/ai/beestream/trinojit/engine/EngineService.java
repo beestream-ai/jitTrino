@@ -39,6 +39,21 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
     @SuppressWarnings("unchecked")
     public Map<String, Object> apply(Map<String, Object> request) {
         String op = (String) request.get("op");
+        if ("join".equals(op)) {
+            synchronized (LOCK) {
+                return join(request);
+            }
+        }
+        if ("strings".equals(op)) {
+            synchronized (LOCK) {
+                return strings(request);
+            }
+        }
+        if ("unique".equals(op)) {
+            synchronized (LOCK) {
+                return unique(request);
+            }
+        }
         if (!"aggregate".equals(op) && !"fits".equals(op)) {
             throw new IllegalArgumentException("Unknown op " + op);
         }
@@ -116,6 +131,209 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
             } catch (RuntimeException ignored) {
                 // The table is gone either way.
             }
+        }
+    }
+
+    // The resident join: its tables and key columns, and the columns it holds of each side.
+    private static String joinKey;
+    private static List<List<Integer>> joinProbeColumns = List.of();
+    private static List<List<Integer>> joinBuildColumns = List.of();
+    private static JoinTable joinTable;
+
+    /** Per join, the matched rows its output buffers were last found to need. */
+    private static final Map<String, Integer> OUT_CAP = new HashMap<>();
+
+    private static final int DEFAULT_OUT_CAP = 1 << 22;
+
+    private static final java.util.regex.Pattern KEPT = java.util.regex.Pattern.compile("kept (\\d+) rows but capacity is");
+
+    private static void dropJoin() {
+        JoinTable table = joinTable;
+        joinTable = null;
+        joinKey = null;
+        joinProbeColumns = List.of();
+        joinBuildColumns = List.of();
+        if (table != null) {
+            try {
+                table.close();
+            } catch (RuntimeException ignored) {
+                // The table is gone either way.
+            }
+        }
+    }
+
+    /** The resident columns extended by the request's; {@code map} receives each request column's place. */
+    private static List<List<Integer>> union(List<List<Integer>> resident, List<int[]> columns, int[] map) {
+        List<List<Integer>> wanted = new ArrayList<>(resident);
+        for (int c = 0; c < columns.size(); c++) {
+            List<Integer> column = List.of(columns.get(c)[0], columns.get(c)[1]);
+            if (!wanted.contains(column)) {
+                wanted.add(column);
+            }
+            map[c] = wanted.indexOf(column);
+        }
+        return wanted;
+    }
+
+    private static List<DeviceTable.Column> spec(List<List<Integer>> columns) {
+        List<DeviceTable.Column> spec = new ArrayList<>();
+        for (List<Integer> column : columns) {
+            spec.add(new DeviceTable.Column(column.get(0), DeviceTable.Kind.values()[column.get(1)]));
+        }
+        return spec;
+    }
+
+    /**
+     * Request {@code op=join}: per side ({@code probe}, {@code build}) its {@code Table}, {@code Files},
+     * {@code Rows}, {@code Columns}, {@code Key} (an index into its columns) and its {@code
+     * Predicates}, {@code Constants} and {@code Bits}; {@code chars}; then {@code outputs}, {@code
+     * factors}, {@code a}, {@code b}, {@code flags}, {@code flagConstants}, {@code flagBits}, over the
+     * pair's columns: the probe's, then the build's. Reply: {@code rows} Integer, {@code doubles}
+     * double[][], {@code longs} long[][], and {@code fits} boolean[], per output whether a packed
+     * string column has every value whole.
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> join(Map<String, Object> request) {
+        String probeTable = (String) request.get("probeTable");
+        String buildTable = (String) request.get("buildTable");
+        List<int[]> probeColumns = (List<int[]>) request.get("probeColumns");
+        List<int[]> buildColumns = (List<int[]>) request.get("buildColumns");
+        int probeKey = (Integer) request.get("probeKey");
+        int buildKey = (Integer) request.get("buildKey");
+        long probeRows = (Long) request.get("probeRows");
+        String key = probeTable + "|" + buildTable + "|" + probeColumns.get(probeKey)[0] + "|" + buildColumns.get(buildKey)[0];
+        boolean same = key.equals(joinKey);
+        int[] probeMap = new int[probeColumns.size()];
+        int[] buildMap = new int[buildColumns.size()];
+        List<List<Integer>> probeWanted = union(same ? joinProbeColumns : List.of(), probeColumns, probeMap);
+        List<List<Integer>> buildWanted = union(same ? joinBuildColumns : List.of(), buildColumns, buildMap);
+        int nRequest = probeColumns.size();
+        int nResident = probeWanted.size();
+        java.util.function.IntUnaryOperator pair = c -> c < 0 ? c : c < nRequest ? probeMap[c] : nResident + buildMap[c - nRequest];
+
+        int[] outputs = ((int[]) request.get("outputs")).clone();
+        for (int o = 0; o < outputs.length; o += 3) {
+            if (outputs[o] == 2 || outputs[o] == 3) {
+                outputs[o + 1] = pair.applyAsInt(outputs[o + 1]);
+            }
+        }
+        int[] factors = ((int[]) request.get("factors")).clone();
+        for (int i = 0; i < factors.length; i++) {
+            factors[i] = pair.applyAsInt(factors[i]);
+        }
+        int[] flags = ((int[]) request.get("flags")).clone();
+        for (int i = 0; i < flags.length; i += 3) {
+            flags[i] = pair.applyAsInt(flags[i]);
+        }
+        int[] probePredicates = remap((int[]) request.get("probePredicates"), probeMap, 3);
+        int[] buildPredicates = remap((int[]) request.get("buildPredicates"), buildMap, 3);
+
+        long size = Math.max((Long) request.get("chars"), CHARS.getOrDefault(key, 0L));
+        int outCap = OUT_CAP.getOrDefault(key, DEFAULT_OUT_CAP);
+        for (int attempt = 0; ; attempt++) {
+            try {
+                if (joinTable == null || !key.equals(joinKey) || probeWanted.size() != joinProbeColumns.size()
+                        || buildWanted.size() != joinBuildColumns.size() || joinTable.outCap() < Math.min(outCap, probeRows)) {
+                    dropJoin();
+                    joinTable = new JoinTable((List<String>) request.get("probeFiles"), probeRows, spec(probeWanted), probeMap[probeKey],
+                            (List<String>) request.get("buildFiles"), (Long) request.get("buildRows"), spec(buildWanted), buildMap[buildKey],
+                            size, outCap);
+                    joinKey = key;
+                    joinProbeColumns = probeWanted;
+                    joinBuildColumns = buildWanted;
+                }
+                JoinTable.Result result = joinTable.join(probePredicates, (double[]) request.get("probeConstants"), (long[]) request.get("probeBits"),
+                        buildPredicates, (double[]) request.get("buildConstants"), (long[]) request.get("buildBits"), outputs, factors,
+                        (double[]) request.get("a"), (double[]) request.get("b"), flags, (double[]) request.get("flagConstants"),
+                        (long[]) request.get("flagBits"));
+                boolean[] fits = new boolean[outputs.length / 3];
+                for (int o = 0; o < fits.length; o++) {
+                    fits[o] = true;
+                    int c = outputs[3 * o + 1];
+                    if (outputs[3 * o] == 2) {
+                        boolean probe = c < nResident;
+                        List<Integer> column = probe ? probeWanted.get(c) : buildWanted.get(c - nResident);
+                        if (column.get(1) == DeviceTable.Kind.PACKED_STRING.ordinal()) {
+                            fits[o] = joinTable.fits(probe, probe ? c : c - nResident);
+                        }
+                    }
+                }
+                Map<String, Object> reply = new HashMap<>();
+                reply.put("rows", result.rows());
+                reply.put("doubles", result.doubles());
+                reply.put("longs", result.longs());
+                reply.put("fits", fits);
+                return reply;
+            } catch (RuntimeException failure) {
+                // Never keep a join whose load or query failed.
+                dropJoin();
+                if (attempt >= MAX_ATTEMPTS) {
+                    throw failure;
+                }
+                long needed = charsNeeded(failure);
+                long kept = keptRows(failure);
+                if (needed >= size) {
+                    size = needed + needed / 8;
+                    CHARS.merge(key, size, Math::max);
+                } else if (kept > outCap) {
+                    outCap = (int) Math.min(probeRows, kept + kept / 4);
+                    OUT_CAP.put(key, outCap);
+                } else if (resident != null) {
+                    // Device memory, perhaps: free the aggregation's table and try once more.
+                    drop();
+                } else {
+                    throw failure;
+                }
+            }
+        }
+    }
+
+    /** The rows a compaction kept, when its capacity is why the query failed, else -1. */
+    private static long keptRows(Throwable failure) {
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            java.util.regex.Matcher m = KEPT.matcher(String.valueOf(t.getMessage()));
+            if (m.find()) {
+                return Long.parseLong(m.group(1));
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Request {@code op=strings}: {@code files}, {@code rows}, {@code column} (its index in the files),
+     * {@code chars}. Reply: {@code offsets} int[] (rows + 1) and {@code bytes} byte[], the column's
+     * values in the order the files hold them, which is the order a join's build rows are numbered.
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> strings(Map<String, Object> request) {
+        List<String> files = (List<String>) request.get("files");
+        long rows = (Long) request.get("rows");
+        int column = (Integer) request.get("column");
+        long size = (Long) request.get("chars");
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return StringColumn.read(files, rows, column, size);
+            } catch (RuntimeException failure) {
+                long needed = charsNeeded(failure);
+                if (needed < size || attempt >= MAX_ATTEMPTS) {
+                    throw failure;
+                }
+                size = needed + needed / 8;
+            }
+        }
+    }
+
+    /** Request {@code op=unique}: {@code files}, {@code rows}, {@code columns} (one integer column). Reply: {@code unique} Boolean. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> unique(Map<String, Object> request) {
+        List<String> files = (List<String>) request.get("files");
+        long rows = (Long) request.get("rows");
+        List<int[]> columns = (List<int[]>) request.get("columns");
+        List<DeviceTable.Column> spec = List.of(new DeviceTable.Column(columns.get(0)[0], DeviceTable.Kind.values()[columns.get(0)[1]]));
+        try (JoinTable table = new JoinTable(files, rows, spec, 0, files, rows, spec, 0, 1024, 1)) {
+            Map<String, Object> reply = new HashMap<>();
+            reply.put("unique", !table.duplicateKeys());
+            return reply;
         }
     }
 

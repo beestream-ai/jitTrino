@@ -1,10 +1,10 @@
 # jitTrino
 
-Trino's Iceberg connector, with filtered aggregations answered on an NVIDIA GPU through
+Trino's Iceberg connector, with filtered aggregations and joins answered on an NVIDIA GPU through
 [TornadoVM](https://github.com/beehive-lab/TornadoVM) and RAPIDS libcudf.
 
 The `jit` connector is Trino's own Iceberg connector, created from the catalog's properties. It takes
-over three planner operations:
+over four planner operations:
 
 - **`applyFilter`** for predicates on null-free numeric, date and string columns: ranges, `IN` lists,
   ORs of ranges of one column, and prefix `LIKE`. The connector enforces these itself. A string is
@@ -14,6 +14,11 @@ over three planner operations:
 - **`applyProjection`** for products of affine factors of DOUBLE columns, such as
   `extendedprice * (1 - discount) * (1 + tax)`.
 - **`applyAggregation`** for `sum`, `avg` and `count`, grouped by up to four columns.
+- **`applyJoin`** for inner joins on one equality of integer columns, when one side's keys are
+  unique (checked once on the device) and Trino estimates at most 8M joined rows. The device filters
+  both sides with their predicates, joins, and computes the projections Trino pushes onto the join:
+  products of affine factors, and prefix `LIKE` tests, which come back as BOOLEAN columns. Trino
+  computes what it cannot push, such as `CASE`, over the joined rows. TPC-H q14 runs this way.
 
 A pushed-down aggregation becomes one split, which the GPU answers from columns it keeps resident
 across queries. Everything else is the Iceberg connector's own code and runs at its speed: other
@@ -38,6 +43,12 @@ digits.
 | SF10 | q6 | 0.022 s | 0.183 s | 8.3x |
 | SF30 (180M rows) | q1 | 0.087 s | 0.993 s | 11.4x |
 | SF30 | q6 | 0.038 s | 0.479 s | 12.6x |
+| SF10, part SF10 | q14 | 0.032 s | 0.437 s | 13.7x |
+| SF30, part SF30 | q14 | 0.051 s | 0.885 s | 17.4x |
+
+q14 is best of 8. Joins of other shapes, SF10 (`bench/join.sql`, all answers the same):
+`count(*)` and `sum` over the join 6-18x, raw columns of both tables under `ORDER BY ... LIMIT` 7x,
+grouped by a part column 7-10x, and no matching rows at parity.
 
 Filters beyond a single range, SF10 (`bench/predicates.sql`, best of 5):
 
@@ -52,12 +63,28 @@ Filters beyond a single range, SF10 (`bench/predicates.sql`, best of 5):
 
 Queries the device does not take run on the Iceberg connector: `min`/`max`, `LIKE` other than a
 prefix, `approx_distinct`, string group keys longer than 8 bytes, string columns of more than 2 GB,
-and tables with delete files (`bench/fallback.sql`, `bench/edge.sql`, `bench/del.sql`). Most run at
+and tables with delete files (`bench/fallback.sql`, `bench/edge.sql`, `bench/del.sql`); and joins
+whose probe side (the table without unique keys) returns strings longer than 8 bytes. Most run at
 its speed. A scan that is not aggregated, such as `ORDER BY ... LIMIT`, under predicates this
 connector claimed is filtered by this connector on the CPU, which is up to about 20% slower than
 Trino's compiled filter (0.19 s against 0.16 s for `bench/fallback.sql`'s second query).
 The first query of a table also loads its columns onto the device, which takes about a second at
 SF10.
+
+### How the join runs
+
+The split follows [flink-jitsql](https://github.com/beestream-ai/flink-jitsql)'s GPU join. When the
+two tables load, cuDF orders the build side's keys (`sortedOrderLongs`), once. For each query, one
+TornadoVM kernel filters each probe row and binary-searches its key among them. cuDF compacts the
+matches (`selectedIndices`), and a second kernel computes each matched pair's outputs. Only the
+matched rows of each output come back, with one partial copy each
+(`transferToHost(new DataRange(out).withOffset(o * cap).withSize(rows))`; no copy when nothing
+matched, since a size of 0 copies the whole array). A string of the build table longer than 8
+bytes comes back by build row from a host copy of its column, read once.
+
+Since the connector, not Trino, enforces the predicates it claims, it scales the table's row
+count by them in `getTableStatistics`, using column ranges from the Iceberg manifests. Without
+this, Trino would estimate the whole table and decline the join.
 
 ## How to run it
 

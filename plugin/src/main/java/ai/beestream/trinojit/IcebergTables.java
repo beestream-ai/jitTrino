@@ -47,7 +47,13 @@ final class IcebergTables {
             List<JitColumnHandle> columns,
             List<String> files,
             long rows,
-            Map<String, Long> nullCounts) {
+            Map<String, Long> nullCounts,
+            Map<String, double[]> ranges) {
+
+        /** The column's smallest and largest value over all files, from the manifests; null when unknown. */
+        double[] range(String column) {
+            return ranges.get(column);
+        }
 
         /** Whether the column holds no nulls in any file, as the manifests count them. */
         boolean nullFree(String column) {
@@ -122,6 +128,8 @@ final class IcebergTables {
         boolean deletes = false;
         long rows = 0;
         Map<Integer, Long> nulls = new ConcurrentHashMap<>();
+        // Per numeric or date column: min and max over the files; NaN once a file has no bound.
+        Map<Integer, double[]> bounds = new java.util.HashMap<>();
         try (CloseableIterable<FileScanTask> tasks = table.newScan().includeColumnStats().planFiles()) {
             for (FileScanTask task : tasks) {
                 if (!task.deletes().isEmpty()) {
@@ -135,17 +143,39 @@ final class IcebergTables {
                 for (Types.NestedField field : fields) {
                     Long n = file.nullValueCounts() == null ? null : file.nullValueCounts().get(field.fieldId());
                     nulls.merge(field.fieldId(), n == null ? Long.MAX_VALUE / 4 : n, Long::sum);
+                    if (field.type().isPrimitiveType() && field.type().typeId() != org.apache.iceberg.types.Type.TypeID.STRING) {
+                        double low = bound(field, file.lowerBounds());
+                        double high = bound(field, file.upperBounds());
+                        double[] b = bounds.computeIfAbsent(field.fieldId(), id -> new double[] {Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY});
+                        b[0] = Double.isNaN(low) || Double.isNaN(b[0]) ? Double.NaN : Math.min(b[0], low);
+                        b[1] = Double.isNaN(high) || Double.isNaN(b[1]) ? Double.NaN : Math.max(b[1], high);
+                    }
                 }
             }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
         Map<String, Long> byName = new java.util.HashMap<>();
+        Map<String, double[]> ranges = new java.util.HashMap<>();
         for (Types.NestedField field : fields) {
             byName.put(field.name(), nulls.getOrDefault(field.fieldId(), 0L));
+            double[] b = bounds.get(field.fieldId());
+            if (b != null && !Double.isNaN(b[0]) && !Double.isNaN(b[1]) && b[0] <= b[1]) {
+                ranges.put(field.name(), b);
+            }
         }
         long snapshotId = table.currentSnapshot() == null ? -1 : table.currentSnapshot().snapshotId();
-        return new Snapshot(metadataLocation, snapshotId, deletes, columns, files, rows, byName);
+        return new Snapshot(metadataLocation, snapshotId, deletes, columns, files, rows, byName, ranges);
+    }
+
+    /** A file's bound of a numeric or date column as a double (a date in days); NaN when it has none. */
+    private static double bound(Types.NestedField field, Map<Integer, java.nio.ByteBuffer> bounds) {
+        java.nio.ByteBuffer buffer = bounds == null ? null : bounds.get(field.fieldId());
+        if (buffer == null) {
+            return Double.NaN;
+        }
+        Object value = org.apache.iceberg.types.Conversions.fromByteBuffer(field.type(), buffer);
+        return value instanceof Number n ? n.doubleValue() : Double.NaN;
     }
 
     private static JitColumnHandle column(Types.NestedField field, int index) {
