@@ -95,17 +95,17 @@ public final class TpchBench {
             1, 0, 0, 0
         };
         return table.aggregate(
-                new int[] {SHIPDATE, Kernels.LE}, new double[] {cutoff},
+                new int[] {SHIPDATE, Kernels.LE, 0}, new double[] {cutoff}, new long[] {(long) cutoff},
                 new int[] {RETURNFLAG, LINESTATUS}, factors, a, b);
     }
 
     static DeviceTable.Result q6(DeviceTable table) {
         int[] preds = {
-            SHIPDATE, Kernels.GE,
-            SHIPDATE, Kernels.LT,
-            DISC, Kernels.GE,
-            DISC, Kernels.LE,
-            QTY, Kernels.LT
+            SHIPDATE, Kernels.GE, 0,
+            SHIPDATE, Kernels.LT, 0,
+            DISC, Kernels.GE, 0,
+            DISC, Kernels.LE, 0,
+            QTY, Kernels.LT, 0
         };
         double[] constants = {
             LocalDate.of(1994, 1, 1).toEpochDay(),
@@ -115,7 +115,7 @@ public final class TpchBench {
             24
         };
         return table.aggregate(
-                preds, constants, new int[] {ONE},
+                preds, constants, new long[constants.length], new int[] {ONE},
                 new int[] {PRICE, DISC, NONE, NONE}, new double[] {1, 1, 0, 0}, new double[] {0, 0, 0, 0});
     }
 

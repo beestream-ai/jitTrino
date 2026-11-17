@@ -3,12 +3,17 @@ package ai.beestream.trinojit;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metrics;
+import io.trino.spi.type.BigintType;
 import io.trino.spi.type.DoubleType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 
 import java.io.IOException;
 import java.util.List;
@@ -27,12 +32,81 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
  */
 final class FilteringPageSource implements ConnectorPageSource {
 
+    private static final int NUMBER = 0;
+    private static final int LONG = 1;
+    private static final int STRING = 2;
+
+    /** One clause: a column, and its ranges as bounds, one of which ranges must hold. */
+    private record Clause(int channel, Type type, int held, JitPredicate[] bounds, int[] rangeStart) {
+
+        /** Whether a value passes some range: {@code x} as a long (a packed string, unsigned), or {@code d} as a double. */
+        boolean passes(long x, double d) {
+            for (int r = 0; r < rangeStart.length - 1; r++) {
+                boolean ok = true;
+                for (int b = rangeStart[r]; b < rangeStart[r + 1] && ok; b++) {
+                    ok = held == NUMBER ? JitMetadata.testDouble(d, bounds[b]) : JitMetadata.testLong(x, bounds[b]);
+                }
+                if (ok) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Whether the value at the position of a block (not a dictionary or run) passes; a null does not. */
+        boolean passes(Block block, int position) {
+            if (block.isNull(position)) {
+                return false;
+            }
+            return switch (held) {
+                case STRING -> {
+                    if (block instanceof VariableWidthBlock v) {
+                        io.airlift.slice.Slice raw = v.getRawSlice();
+                        int length = v.getSliceLength(position);
+                        yield passes(JitMetadata.pack(raw.byteArray(), raw.byteArrayOffset() + v.getRawSliceOffset(position), Math.min(8, length)), 0);
+                    }
+                    io.airlift.slice.Slice slice = type.getSlice(block, position);
+                    yield passes(JitMetadata.pack(slice.byteArray(), slice.byteArrayOffset(), Math.min(8, slice.length())), 0);
+                }
+                case LONG -> passes(type.getLong(block, position), 0);
+                default -> passes(0, type instanceof DoubleType ? DOUBLE.getDouble(block, position) : type.getLong(block, position));
+            };
+        }
+
+        /** Keeps the selected positions that pass; returns how many remain. */
+        int filter(Block block, int[] selected, int n) {
+            if (block instanceof RunLengthEncodedBlock rle) {
+                return passes(rle.getValue(), 0) ? n : 0;
+            }
+            if (block instanceof DictionaryBlock dictionary) {
+                // Each dictionary value once, then the rows by id.
+                Block values = dictionary.getDictionary();
+                boolean[] pass = new boolean[values.getPositionCount()];
+                for (int d = 0; d < pass.length; d++) {
+                    pass[d] = passes(values, d);
+                }
+                int kept = 0;
+                for (int i = 0; i < n; i++) {
+                    int position = selected[i];
+                    if (pass[dictionary.getId(position)]) {
+                        selected[kept++] = position;
+                    }
+                }
+                return kept;
+            }
+            int kept = 0;
+            for (int i = 0; i < n; i++) {
+                int position = selected[i];
+                if (passes(block, position)) {
+                    selected[kept++] = position;
+                }
+            }
+            return kept;
+        }
+    }
+
     private final ConnectorPageSource delegate;
-    // per predicate: channel in the scan, operator, constant, column type
-    private final int[] predicateChannel;
-    private final int[] predicateOp;
-    private final double[] predicateConstant;
-    private final Type[] predicateType;
+    private final Clause[] clauses;
     // per output column: channel in the scan, or -1 for an expression
     private final int[] outputChannel;
     // per expression output: per factor, channel (-1 for the constant 1)
@@ -43,19 +117,30 @@ final class FilteringPageSource implements ConnectorPageSource {
 
     FilteringPageSource(ConnectorPageSource delegate, JitTableHandle table, List<ColumnHandle> read, List<ColumnHandle> outputs) {
         this.delegate = delegate;
-        int n = table.predicates().size();
-        predicateChannel = new int[n];
-        predicateOp = new int[n];
-        predicateConstant = new double[n];
-        predicateType = new Type[n];
-        for (int p = 0; p < n; p++) {
-            JitPredicate predicate = table.predicates().get(p);
-            ColumnHandle column = table.sources().get(predicate.column());
-            predicateChannel[p] = read.indexOf(column);
-            predicateOp[p] = predicate.op();
-            predicateConstant[p] = predicate.constant();
-            predicateType[p] = ((io.trino.plugin.iceberg.IcebergColumnHandle) column).getType();
+        // The handle's bounds come ordered by group; a clause is one column's.
+        List<Clause> list = new java.util.ArrayList<>();
+        List<JitPredicate> all = table.predicates();
+        for (int p = 0; p < all.size(); ) {
+            int clause = all.get(p).clause();
+            int q = p;
+            List<Integer> starts = new java.util.ArrayList<>();
+            int group = Integer.MIN_VALUE;
+            while (q < all.size() && all.get(q).clause() == clause) {
+                if (all.get(q).group() != group) {
+                    group = all.get(q).group();
+                    starts.add(q - p);
+                }
+                q++;
+            }
+            starts.add(q - p);
+            ColumnHandle column = table.sources().get(all.get(p).column());
+            Type type = ((io.trino.plugin.iceberg.IcebergColumnHandle) column).getType();
+            int held = type instanceof VarcharType ? STRING : type instanceof BigintType ? LONG : NUMBER;
+            list.add(new Clause(read.indexOf(column), type, held, all.subList(p, q).toArray(new JitPredicate[0]),
+                    starts.stream().mapToInt(Integer::intValue).toArray()));
+            p = q;
         }
+        clauses = list.toArray(new Clause[0]);
         outputChannel = new int[outputs.size()];
         factorChannel = new int[outputs.size()][];
         factorA = new double[outputs.size()][];
@@ -89,55 +174,23 @@ final class FilteringPageSource implements ConnectorPageSource {
         if (positions.length < rows) {
             positions = new int[rows];
         }
-        int selected = 0;
-        if (predicateChannel.length == 0) {
-            for (int i = 0; i < rows; i++) {
-                positions[i] = i;
-            }
-            selected = rows;
-        } else {
-            Block[] blocks = new Block[predicateChannel.length];
-            for (int p = 0; p < blocks.length; p++) {
-                blocks[p] = page.getBlock(predicateChannel[p]);
-            }
-            for (int i = 0; i < rows; i++) {
-                if (passes(blocks, i)) {
-                    positions[selected++] = i;
-                }
-            }
-            if (selected < rows) {
-                page.selectPositions(positions, 0, selected);
-            }
+        for (int i = 0; i < rows; i++) {
+            positions[i] = i;
+        }
+        // Clause by clause, each over the rows the ones before kept: a later column is decoded
+        // only where it still matters.
+        int selected = rows;
+        for (int c = 0; c < clauses.length && selected > 0; c++) {
+            selected = clauses[c].filter(page.getBlock(clauses[c].channel()), positions, selected);
+        }
+        if (selected < rows) {
+            page.selectPositions(positions, 0, selected);
         }
         Block[] out = new Block[outputChannel.length];
         for (int o = 0; o < out.length; o++) {
             out[o] = outputChannel[o] >= 0 ? page.getBlock(outputChannel[o]) : expression(page, o, selected);
         }
         return SourcePage.create(new Page(selected, out));
-    }
-
-    private boolean passes(Block[] blocks, int position) {
-        for (int p = 0; p < blocks.length; p++) {
-            Block block = blocks[p];
-            if (block.isNull(position)) {
-                return false;
-            }
-            Type type = predicateType[p];
-            double x = type instanceof DoubleType ? DOUBLE.getDouble(block, position) : type.getLong(block, position);
-            double k = predicateConstant[p];
-            boolean ok = switch (predicateOp[p]) {
-                case JitMetadata.EQ -> x == k;
-                case JitMetadata.LT -> x < k;
-                case JitMetadata.LE -> x <= k;
-                case JitMetadata.GT -> x > k;
-                case JitMetadata.GE -> x >= k;
-                default -> false;
-            };
-            if (!ok) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private Block expression(SourcePage page, int output, int rows) {

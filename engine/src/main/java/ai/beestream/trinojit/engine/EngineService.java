@@ -16,12 +16,14 @@ import java.util.function.Function;
  * <p>Request {@code op=aggregate}: {@code table} (a key naming one snapshot), {@code files}
  * (List&lt;String&gt;), {@code rows} (Long), {@code columns} (List&lt;int[]{fileIndex, kind}&gt;, kind
  * the {@link DeviceTable.Kind} ordinal), {@code chars} (Long, bytes a string column may decode to),
- * then the query: {@code predicates} int[], {@code constants} double[], {@code keys} int[], {@code
+ * then the query: {@code predicates} int[] (column, operator, group per bound), {@code constants}
+ * double[], {@code bits} long[], {@code keys} int[], {@code
  * factors} int[], {@code a} double[], {@code b} double[], all over indices into {@code columns}.
  * Reply: {@code groups} Integer, {@code keys} long[][], {@code sums} double[][].
  *
  * <p>Request {@code op=fits}: the table and {@code columns} as above, the first a string column.
- * Reply: {@code fits} Boolean, whether all its values fit in 8 bytes and so can be a group key.
+ * Reply: {@code fits} Boolean, whether all its values fit in 8 bytes with no zero byte, and so
+ * can be a group key or be compared packed.
  *
  * <p>The device keeps one table at a time: its columns stay resident across queries, and a query
  * needing a column it lacks rebuilds it with the union.
@@ -57,85 +59,73 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                 }
                 map[c] = wanted.indexOf(column);
             }
-            if (resident == null || !key.equals(residentKey) || wanted.size() != residentColumns.size()) {
-                if (resident != null) {
-                    resident.close();
-                    resident = null;
-                }
-                // Until the new table exists there is none: a failed build leaves nothing stale.
-                residentKey = null;
-                residentColumns = List.of();
-                List<DeviceTable.Column> spec = new ArrayList<>();
-                for (List<Integer> column : wanted) {
-                    spec.add(new DeviceTable.Column(column.get(0), DeviceTable.Kind.values()[column.get(1)]));
-                }
-                resident = new DeviceTable(files, rows, spec, chars);
-                residentKey = key;
-                residentColumns = wanted;
-            }
-            if ("fits".equals(op)) {
-                // Planning asks whether a string column can be a group key: every value in 8 bytes.
-                boolean fits;
+            // A string column may decode to more bytes than guessed: each failed load names what it
+            // needed, and the table is built again at that size, as often as columns need more.
+            long size = Math.max(chars, CHARS.getOrDefault(key, 0L));
+            for (int attempt = 0; ; attempt++) {
                 try {
-                    fits = resident.fits(map[0]);
+                    if (resident == null || !key.equals(residentKey) || wanted.size() != residentColumns.size()) {
+                        drop();
+                        List<DeviceTable.Column> spec = new ArrayList<>();
+                        for (List<Integer> column : wanted) {
+                            spec.add(new DeviceTable.Column(column.get(0), DeviceTable.Kind.values()[column.get(1)]));
+                        }
+                        resident = new DeviceTable(files, rows, spec, size);
+                        residentKey = key;
+                        residentColumns = wanted;
+                    }
+                    Map<String, Object> reply = new HashMap<>();
+                    if ("fits".equals(op)) {
+                        // Planning asks whether a string column can be a group key or be compared packed.
+                        reply.put("fits", resident.fits(map[0]));
+                        return reply;
+                    }
+                    DeviceTable.Result result = run(request, map);
+                    reply.put("groups", result.groups());
+                    reply.put("keys", result.keys());
+                    reply.put("sums", result.sums());
+                    return reply;
                 } catch (RuntimeException failure) {
+                    // Never keep a table whose load or query failed: its columns may not hold the data.
+                    drop();
                     long needed = charsNeeded(failure);
-                    resident.close();
-                    resident = null;
-                    residentKey = null;
-                    residentColumns = List.of();
-                    if (needed < 0) {
+                    if (needed < 0 || needed < size || attempt >= MAX_ATTEMPTS) {
                         throw failure;
                     }
-                    List<DeviceTable.Column> spec = new ArrayList<>();
-                    for (List<Integer> column : wanted) {
-                        spec.add(new DeviceTable.Column(column.get(0), DeviceTable.Kind.values()[column.get(1)]));
-                    }
-                    resident = new DeviceTable(files, rows, spec, needed + needed / 8);
-                    residentKey = key;
-                    residentColumns = wanted;
-                    fits = resident.fits(map[0]);
+                    size = needed + needed / 8;
+                    CHARS.merge(key, size, Math::max);
                 }
-                Map<String, Object> reply = new HashMap<>();
-                reply.put("fits", fits);
-                return reply;
             }
-            DeviceTable.Result result;
+        }
+    }
+
+    /** Loads a table may take, each with more string bytes than the last. */
+    private static final int MAX_ATTEMPTS = 8;
+
+    /** Per table, the string bytes a column was last found to need. */
+    private static final Map<String, Long> CHARS = new HashMap<>();
+
+    private static void drop() {
+        DeviceTable table = resident;
+        resident = null;
+        residentKey = null;
+        residentColumns = List.of();
+        if (table != null) {
             try {
-                result = run(request, map);
-            } catch (RuntimeException failure) {
-                // A string column decoded to more bytes than guessed: rebuild at the exact size.
-                long needed = charsNeeded(failure);
-                resident.close();
-                resident = null;
-                residentKey = null;
-                residentColumns = List.of();
-                if (needed < 0) {
-                    throw failure;
-                }
-                List<DeviceTable.Column> spec = new ArrayList<>();
-                for (List<Integer> column : wanted) {
-                    spec.add(new DeviceTable.Column(column.get(0), DeviceTable.Kind.values()[column.get(1)]));
-                }
-                resident = new DeviceTable(files, rows, spec, needed + needed / 8);
-                residentKey = key;
-                residentColumns = wanted;
-                result = run(request, map);
+                table.close();
+            } catch (RuntimeException ignored) {
+                // The table is gone either way.
             }
-            Map<String, Object> reply = new HashMap<>();
-            reply.put("groups", result.groups());
-            reply.put("keys", result.keys());
-            reply.put("sums", result.sums());
-            return reply;
         }
     }
 
     private static DeviceTable.Result run(Map<String, Object> request, int[] map) {
         return resident.aggregate(
-                            remap((int[]) request.get("predicates"), map, true),
+                            remap((int[]) request.get("predicates"), map, 3),
                             (double[]) request.get("constants"),
-                            remap((int[]) request.get("keys"), map, false),
-                            remap((int[]) request.get("factors"), map, false),
+                            (long[]) request.get("bits"),
+                            remap((int[]) request.get("keys"), map, 1),
+                            remap((int[]) request.get("factors"), map, 1),
                             (double[]) request.get("a"),
                             (double[]) request.get("b"));
     }
@@ -154,9 +144,9 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
     }
 
     /** Column indices of the request mapped to the resident table's; negatives stay. */
-    private static int[] remap(int[] values, int[] map, boolean pairs) {
+    private static int[] remap(int[] values, int[] map, int stride) {
         int[] out = values.clone();
-        for (int i = 0; i < out.length; i += pairs ? 2 : 1) {
+        for (int i = 0; i < out.length; i += stride) {
             if (out[i] >= 0) {
                 out[i] = map[out[i]];
             }

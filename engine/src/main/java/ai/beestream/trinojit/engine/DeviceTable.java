@@ -52,7 +52,7 @@ public final class DeviceTable implements AutoCloseable {
     /** A grouped aggregation's answer: per group, its keys and the sum of each value. */
     public record Result(int groups, long[][] keys, double[][] sums) {}
 
-    public static final int MAX_PREDICATES = 16;
+    public static final int MAX_PREDICATES = 64;
     public static final int MAX_KEYS = 4;
     /** Value expressions a query may have; one more is kept for the rows a group counts. */
     public static final int MAX_VALUES = 7;
@@ -71,8 +71,9 @@ public final class DeviceTable implements AutoCloseable {
     private final long[] rowsHolder = new long[1];
     private final int[] groupSize = new int[3];
     private final IntArray params = new IntArray(Kernels.P_SIZE);
-    private final IntArray pred = new IntArray(2 * MAX_PREDICATES);
+    private final IntArray pred = new IntArray(3 * MAX_PREDICATES);
     private final DoubleArray predConst = new DoubleArray(MAX_PREDICATES);
+    private final LongArray predBits = new LongArray(MAX_PREDICATES);
     private final IntArray keyCol = new IntArray(MAX_KEYS);
     private final IntArray keyString = new IntArray(MAX_KEYS);
     private final IntArray keyMult = new IntArray(MAX_KEYS);
@@ -148,18 +149,19 @@ public final class DeviceTable implements AutoCloseable {
             stringColumns[s] = columns.get(stringList.get(s)).fileIndex();
         }
         int longSlots = longs + strings;
-        if (strings > 0 && (long) strings * Math.max(1024, charsPerString) > Integer.MAX_VALUE - 8) {
+        if (strings > 0 && Math.max(1024, charsPerString) > Integer.MAX_VALUE - 8) {
             // The device's string bytes are indexed with ints: refuse before anything runs.
             throw new UnsupportedOperationException(
-                    strings + " string columns of up to " + charsPerString + " bytes each are beyond the device's 2 GB of string bytes");
+                    "A string column of " + charsPerString + " bytes is beyond the device's 2 GB of string bytes");
         }
         int charsStride = (int) Math.max(1024, charsPerString);
 
         IntArray intData = new IntArray(Math.max(1, ints * cap));
         this.longData = new LongArray(Math.max(1, longSlots * cap));
         DoubleArray doubleData = new DoubleArray(Math.max(1, doubles * cap));
-        IntArray offsets = new IntArray(Math.max(1, strings * (cap + 1)));
-        ByteArray chars = new ByteArray(Math.max(1, (long) strings * charsStride));
+        // One string column's offsets and bytes at a time: each is read, packed, and its bytes dropped.
+        IntArray offsets = new IntArray(Math.max(1, strings > 0 ? cap + 1 : 1));
+        ByteArray chars = new ByteArray(Math.max(1, strings > 0 ? charsStride : 1));
         ByteArray valid = new ByteArray(Math.max(1, (long) (numeric.size() + strings) * cap));
         IntArray codes = new IntArray(Math.max(1, strings * cap));
         this.dict = new LongArray(Math.max(1, strings * Kernels.DICT));
@@ -173,7 +175,7 @@ public final class DeviceTable implements AutoCloseable {
 
         TaskGraph graph =
                 new TaskGraph("table")
-                        .transferToDevice(DataTransferMode.EVERY_EXECUTION, params, pred, predConst, keyCol, keyString, keyMult, factorCol,
+                        .transferToDevice(DataTransferMode.EVERY_EXECUTION, params, pred, predConst, predBits, keyCol, keyString, keyMult, factorCol,
                                 factorA, factorB, dict, dictSize)
                         .transferToDevice(DataTransferMode.FIRST_EXECUTION, colKind, colSlot, intData, longData, doubleData, offsets, chars,
                                 valid, codes, partials, keys, values, outKeys, outResults, groups, groupKeys, groupResults, slots, tooLong);
@@ -184,19 +186,19 @@ public final class DeviceTable implements AutoCloseable {
         }
         List<String> rowTasks = new ArrayList<>();
         if (strings > 0) {
-            graph.libraryTask("readStrings", Cudf::readParquetStringColumns, path, stringColumns, rowsHolder, cap, offsets, chars,
-                    (long) charsStride, valid, numeric.size());
             for (int s = 0; s < strings; s++) {
-                graph.task("pack" + s, Kernels::packStrings, context, params, offsets, chars, s, charsStride, longs + s, longData, tooLong);
+                graph.libraryTask("readStrings" + s, Cudf::readParquetStringColumns, path, new int[] {stringColumns[s]}, rowsHolder, cap,
+                        offsets, chars, (long) charsStride, valid, numeric.size() + s);
+                graph.task("pack" + s, Kernels::packStrings, context, params, offsets, chars, s, longs + s, longData, tooLong);
                 rowTasks.add("pack" + s);
             }
             graph.task("encode", Kernels::encode, context, params, longData, dict, dictSize, codes);
             rowTasks.add("encode");
         }
-        graph.task("dense", Kernels::dense, context, params, colKind, colSlot, pred, predConst, keyString, keyMult, factorCol, factorA,
+        graph.task("dense", Kernels::dense, context, params, colKind, colSlot, pred, predConst, predBits, keyString, keyMult, factorCol, factorA,
                         factorB, intData, longData, doubleData, codes, partials)
                 .task("reduce", Kernels::reduceSlots, context, params, partials, slots)
-                .task("evaluate", Kernels::evaluate, context, params, colKind, colSlot, pred, predConst, keyCol, factorCol, factorA,
+                .task("evaluate", Kernels::evaluate, context, params, colKind, colSlot, pred, predConst, predBits, keyCol, factorCol, factorA,
                         factorB, intData, longData, doubleData, keys, values)
                 .libraryTask("aggregate", Cudf::groupAggregateLongs, groupSize, CudfAggregation.SUM.code(), keys, values, chunk, outKeys,
                         outResults, groups)
@@ -224,12 +226,14 @@ public final class DeviceTable implements AutoCloseable {
     /**
      * Sums each value expression per group of the rows that pass every predicate.
      *
-     * @param predicates (column, operator) pairs, operators as in {@link Kernels}
-     * @param constants one per predicate
+     * @param predicates (column, operator, group) per bound, operators as in {@link Kernels}; a
+     *     group's bounds form a range, ranges of a clause ({@code group >> 16}) are alternatives
+     * @param constants one per bound, compared with a column held as a double or an int
+     * @param bits one per bound, compared with a column held as a long
      * @param keyColumns the group-key columns, or {@code {-1}} for one group
      * @param factorColumns {@link Kernels#FACTORS} per value: a column, -1 for 1, -2 for none
      */
-    public synchronized Result aggregate(int[] predicates, double[] constants, int[] keyColumns, int[] factorColumns, double[] a,
+    public synchronized Result aggregate(int[] predicates, double[] constants, long[] bits, int[] keyColumns, int[] factorColumns, double[] a,
             double[] b) {
         int nPred = constants.length;
         int nValues = factorColumns.length / Kernels.FACTORS;
@@ -258,11 +262,12 @@ public final class DeviceTable implements AutoCloseable {
             factorA.set(at, 0.0);
             factorB.set(at, f == 0 ? 1.0 : 0.0);
         }
-        for (int i = 0; i < 2 * nPred; i++) {
+        for (int i = 0; i < 3 * nPred; i++) {
             pred.set(i, predicates[i]);
         }
         for (int i = 0; i < nPred; i++) {
             predConst.set(i, constants[i]);
+            predBits.set(i, bits[i]);
         }
         params.set(Kernels.P_ROWS, (int) rows);
         params.set(Kernels.P_CAP, cap);

@@ -48,13 +48,16 @@ final class JitPageSource implements ConnectorPageSource {
             return columns.size() - 1;
         });
 
-        int[] predicates = new int[2 * table.predicates().size()];
+        int[] predicates = new int[3 * table.predicates().size()];
         double[] constants = new double[table.predicates().size()];
+        long[] bits = new long[table.predicates().size()];
         for (int p = 0; p < constants.length; p++) {
             JitPredicate predicate = table.predicates().get(p);
-            predicates[2 * p] = use.applyAsInt(predicate.column());
-            predicates[2 * p + 1] = predicate.op();
+            predicates[3 * p] = use.applyAsInt(predicate.column());
+            predicates[3 * p + 1] = predicate.op();
+            predicates[3 * p + 2] = predicate.group();
             constants[p] = predicate.constant();
+            bits[p] = predicate.bits();
         }
         int[] keys = new int[Math.max(1, aggregation.groupBy().size())];
         keys[0] = ONE;
@@ -111,6 +114,7 @@ final class JitPageSource implements ConnectorPageSource {
         request.put("chars", snapshot.rows() * 2 + (1 << 20));
         request.put("predicates", predicates);
         request.put("constants", constants);
+        request.put("bits", bits);
         request.put("keys", keys);
         request.put("factors", factorCols.stream().mapToInt(Integer::intValue).toArray());
         request.put("a", a.stream().mapToDouble(Double::doubleValue).toArray());

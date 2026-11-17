@@ -48,6 +48,8 @@ final class Kernels {
     static final int LE = 3;
     static final int GT = 4;
     static final int GE = 5;
+    /** Set in an operator: the column is a packed string, compared unsigned. */
+    static final int UNSIGNED = 8;
 
     // modes
     static final int DENSE = 1;
@@ -84,27 +86,89 @@ final class Kernels {
         return x;
     }
 
-    /** Whether row {@code i} passes every predicate. */
-    static int passes(int i, int cap, IntArray params, IntArray colKind, IntArray colSlot, IntArray pred, DoubleArray predConst,
+    /** Whether {@code c} (negative, zero or positive, as {@code x} compares with the bound) satisfies {@code op}. */
+    static int satisfies(int c, int op) {
+        int ok;
+        if (op == EQ) {
+            ok = c == 0 ? 1 : 0;
+        } else if (op == NE) {
+            ok = c != 0 ? 1 : 0;
+        } else if (op == LT) {
+            ok = c < 0 ? 1 : 0;
+        } else if (op == LE) {
+            ok = c <= 0 ? 1 : 0;
+        } else if (op == GT) {
+            ok = c > 0 ? 1 : 0;
+        } else {
+            ok = c >= 0 ? 1 : 0;
+        }
+        return ok;
+    }
+
+    /** Whether row {@code i} passes bound {@code p}: as a long for a column held as one, else as a double. */
+    static int bound(int p, int i, int cap, IntArray colKind, IntArray colSlot, IntArray pred, DoubleArray predConst, LongArray predBits,
             IntArray ints, LongArray longs, DoubleArray doubles) {
+        int c = pred.get(3 * p);
+        int op = pred.get(3 * p + 1);
+        int cmp;
+        if (colKind.get(c) == LONG) {
+            long x = longs.get(colSlot.get(c) * cap + i);
+            long k = predBits.get(p);
+            if (op >= UNSIGNED) {
+                // Unsigned order: flip the sign bits.
+                x = x ^ Long.MIN_VALUE;
+                k = k ^ Long.MIN_VALUE;
+                op = op - UNSIGNED;
+            }
+            cmp = x < k ? -1 : (x > k ? 1 : 0);
+        } else {
+            double x = column(c, i, cap, colKind, colSlot, ints, longs, doubles);
+            double k = predConst.get(p);
+            cmp = x < k ? -1 : (x > k ? 1 : (x == k ? 0 : 2));
+        }
+        return cmp == 2 ? 0 : satisfies(cmp, op);
+    }
+
+    /**
+     * Whether row {@code i} passes every clause: some range of each with all its bounds. Bounds come
+     * ordered by group; a group's bounds are a range, a clause's ranges ({@code group >> 16}) its
+     * alternatives.
+     */
+    static int passes(int i, int cap, IntArray params, IntArray colKind, IntArray colSlot, IntArray pred, DoubleArray predConst,
+            LongArray predBits, IntArray ints, LongArray longs, DoubleArray doubles) {
         int pass = 1;
         int preds = params.get(P_PREDS);
+        int clause = -1;
+        int clauseOk = 0;
+        int group = -1;
+        int rangeOk = 0;
         for (int p = 0; p < preds && pass == 1; p++) {
-            double x = column(pred.get(2 * p), i, cap, colKind, colSlot, ints, longs, doubles);
-            int op = pred.get(2 * p + 1);
-            double k = predConst.get(p);
-            if (op == EQ) {
-                pass = x == k ? 1 : 0;
-            } else if (op == NE) {
-                pass = x != k ? 1 : 0;
-            } else if (op == LT) {
-                pass = x < k ? 1 : 0;
-            } else if (op == LE) {
-                pass = x <= k ? 1 : 0;
-            } else if (op == GT) {
-                pass = x > k ? 1 : 0;
-            } else {
-                pass = x >= k ? 1 : 0;
+            int g = pred.get(3 * p + 2);
+            if (g != group) {
+                if (group >= 0 && rangeOk == 1) {
+                    clauseOk = 1;
+                }
+                int cl = g >> 16;
+                if (cl != clause) {
+                    if (clause >= 0 && clauseOk == 0) {
+                        pass = 0;
+                    }
+                    clause = cl;
+                    clauseOk = 0;
+                }
+                group = g;
+                rangeOk = 1;
+            }
+            if (rangeOk == 1 && clauseOk == 0) {
+                rangeOk = bound(p, i, cap, colKind, colSlot, pred, predConst, predBits, ints, longs, doubles);
+            }
+        }
+        if (pass == 1 && group >= 0) {
+            if (rangeOk == 1) {
+                clauseOk = 1;
+            }
+            if (clauseOk == 0) {
+                pass = 0;
             }
         }
         return pass;
@@ -128,17 +192,18 @@ final class Kernels {
     }
 
     /**
-     * On the load: packs each string of a strings column (cuDF layout) into a long that orders as
-     * the string does, its first 8 bytes big-endian; flags a string longer than 8 bytes.
+     * On the load: packs each string of the strings column just read (cuDF layout) into a long that
+     * orders as the string does, its first 8 bytes big-endian; flags {@code column} when a string is
+     * longer than 8 bytes or holds a zero byte.
      */
-    static void packStrings(KernelContext context, IntArray params, IntArray offsets, ByteArray chars, int column, int charsStride,
-            int slot, LongArray longs, IntArray tooLong) {
+    static void packStrings(KernelContext context, IntArray params, IntArray offsets, ByteArray chars, int column, int slot,
+            LongArray longs, IntArray tooLong) {
         int i = context.globalIdx;
         int rows = params.get(P_ROWS);
         int cap = params.get(P_CAP);
         if (i < rows && params.get(P_LOAD) == 1) {
-            int start = offsets.get(column * (cap + 1) + i);
-            int end = offsets.get(column * (cap + 1) + i + 1);
+            int start = offsets.get(i);
+            int end = offsets.get(i + 1);
             if (end - start > 8) {
                 tooLong.set(column, 1);
             }
@@ -146,7 +211,12 @@ final class Kernels {
             for (int b = 0; b < 8; b++) {
                 packed = packed << 8;
                 if (start + b < end) {
-                    packed = packed | (chars.get(column * charsStride + start + b) & 0xFFL);
+                    int byteValue = chars.get(start + b) & 0xFF;
+                    if (byteValue == 0) {
+                        // A zero byte packs as the padding does: such a column cannot be compared packed.
+                        tooLong.set(column, 1);
+                    }
+                    packed = packed | byteValue;
                 }
             }
             longs.set(slot * cap + i, packed);
@@ -183,7 +253,7 @@ final class Kernels {
      * its threads' accumulators into one partial per slot.
      */
     static void dense(KernelContext context, IntArray params, IntArray colKind, IntArray colSlot, IntArray pred, DoubleArray predConst,
-            IntArray keyString, IntArray keyMult, IntArray factorCol, DoubleArray factorA, DoubleArray factorB, IntArray ints,
+            LongArray predBits, IntArray keyString, IntArray keyMult, IntArray factorCol, DoubleArray factorA, DoubleArray factorB, IntArray ints,
             LongArray longs, DoubleArray doubles, IntArray codes, DoubleArray partials) {
         double[] acc = context.allocateDoubleLocalArray(DENSE_THREADS * SLOTS);
         int t = context.localIdx;
@@ -199,7 +269,7 @@ final class Kernels {
             int nValues = params.get(P_VALUES);
             int total = DENSE_BLOCKS * DENSE_THREADS;
             for (int i = context.globalIdx; i < rows; i += total) {
-                if (passes(i, cap, params, colKind, colSlot, pred, predConst, ints, longs, doubles) == 1) {
+                if (passes(i, cap, params, colKind, colSlot, pred, predConst, predBits, ints, longs, doubles) == 1) {
                     int group = 0;
                     for (int k = 0; k < nKeys; k++) {
                         group = group + codes.get(keyString.get(k) * cap + i) * keyMult.get(k);
@@ -238,14 +308,14 @@ final class Kernels {
      * (the sentinel when it does not pass) and values, at chunk stride.
      */
     static void evaluate(KernelContext context, IntArray params, IntArray colKind, IntArray colSlot, IntArray pred, DoubleArray predConst,
-            IntArray keyCol, IntArray factorCol, DoubleArray factorA, DoubleArray factorB, IntArray ints, LongArray longs,
+            LongArray predBits, IntArray keyCol, IntArray factorCol, DoubleArray factorA, DoubleArray factorB, IntArray ints, LongArray longs,
             DoubleArray doubles, LongArray keys, DoubleArray values) {
         int j = context.globalIdx;
         int chunk = params.get(P_CHUNK);
         if (j < params.get(P_CHUNK_ROWS) && params.get(P_MODE) == HASHED) {
             int cap = params.get(P_CAP);
             int i = params.get(P_OFFSET) + j;
-            int pass = passes(i, cap, params, colKind, colSlot, pred, predConst, ints, longs, doubles);
+            int pass = passes(i, cap, params, colKind, colSlot, pred, predConst, predBits, ints, longs, doubles);
             int nKeys = params.get(P_KEYS);
             for (int k = 0; k < nKeys; k++) {
                 int c = keyCol.get(k);

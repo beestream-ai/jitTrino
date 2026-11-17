@@ -28,6 +28,7 @@ import io.trino.spi.type.DateType;
 import io.trino.spi.type.DoubleType;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
@@ -42,6 +43,8 @@ import java.util.Optional;
 import java.util.Set;
 
 import static io.trino.spi.expression.StandardFunctions.ADD_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.AND_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.LIKE_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.CAST_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.MULTIPLY_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.NEGATE_FUNCTION_NAME;
@@ -73,6 +76,10 @@ final class JitMetadata implements InvocationHandler {
     static final int LE = 3;
     static final int GT = 4;
     static final int GE = 5;
+    /** Set in a predicate's operator: compare packed strings, unsigned, as Trino orders varchar bytes. */
+    static final int UNSIGNED = 8;
+    /** Bounds a table's predicates may have in all, so that an {@code IN} list of a few dozen values fits. */
+    static final int MAX_BOUNDS = 64;
 
     /** Pushdowns that would change what the scan returns: declined on a handle this connector extended. */
     private static final Set<String> DECLINED =
@@ -170,22 +177,62 @@ final class JitMetadata implements InvocationHandler {
         ConnectorTableHandle newBase = iceberg.map(ConstraintApplicationResult::getHandle).orElse(base);
 
         IcebergTables.Snapshot snapshot = snapshot(newBase);
+        if (snapshot != null && snapshot.deletes()) {
+            // The device never answers for a table with delete files: Iceberg filters its scans faster.
+            snapshot = null;
+        }
         List<JitPredicate> predicates = new ArrayList<>(jit == null ? List.of() : jit.predicates());
         Map<String, ColumnHandle> sources = new LinkedHashMap<>(jit == null ? Map.of() : jit.sources());
         Map<ColumnHandle, Domain> remaining = new HashMap<>();
         boolean claimed = false;
+        int clause = predicates.stream().mapToInt(JitPredicate::clause).max().orElse(-1) + 1;
+        // Clauses the handle enforces already: the optimizer offers the same constraint again.
+        Set<List<List<Object>>> enforced = new java.util.HashSet<>();
+        for (int c = 0; c < clause; c++) {
+            int at = c;
+            enforced.add(signature(predicates.stream().filter(x -> x.clause() == at).toList()));
+        }
         if (snapshot != null && constraint.getSummary().getDomains().isPresent()) {
             for (Map.Entry<ColumnHandle, Domain> entry : constraint.getSummary().getDomains().get().entrySet()) {
                 List<JitPredicate> translated = entry.getKey() instanceof IcebergColumnHandle column
-                        ? predicates(column, entry.getValue(), snapshot)
+                        ? predicates(column, entry.getValue(), snapshot, clause)
                         : null;
+                if (translated != null && predicates.size() + translated.size() > MAX_BOUNDS) {
+                    translated = null;
+                }
                 if (translated == null) {
                     remaining.put(entry.getKey(), entry.getValue());
-                } else {
+                } else if (enforced.add(signature(translated))) {
                     predicates.addAll(translated);
+                    clause++;
                     sources.put(((IcebergColumnHandle) entry.getKey()).getName(), entry.getKey());
                     claimed = true;
                 }
+            }
+        }
+        // Prefix LIKEs, which Trino keeps in the expression even when it derived their range.
+        ConnectorExpression expression = constraint.getExpression();
+        if (snapshot != null) {
+            List<ConnectorExpression> conjuncts = expression instanceof Call and && and.getFunctionName().equals(AND_FUNCTION_NAME)
+                    ? and.getArguments()
+                    : List.of(expression);
+            List<ConnectorExpression> kept = new ArrayList<>();
+            for (ConnectorExpression conjunct : conjuncts) {
+                IcebergColumnHandle column = likeColumn(conjunct, constraint.getAssignments());
+                List<JitPredicate> translated = column == null ? null : likePrefix(column, conjunct, snapshot, clause);
+                if (translated == null || predicates.size() + translated.size() > MAX_BOUNDS) {
+                    kept.add(conjunct);
+                    continue;
+                }
+                if (enforced.add(signature(translated))) {
+                    predicates.addAll(translated);
+                    clause++;
+                    sources.put(column.getName(), column);
+                }
+                claimed = true;
+            }
+            if (kept.size() != conjuncts.size()) {
+                expression = kept.isEmpty() ? Constant.TRUE : kept.size() == 1 ? kept.get(0) : new Call(io.trino.spi.type.BooleanType.BOOLEAN, AND_FUNCTION_NAME, kept);
             }
         }
         if (!claimed) {
@@ -200,43 +247,203 @@ final class JitMetadata implements InvocationHandler {
         }
         TupleDomain<ColumnHandle> remainingFilter = constraint.getSummary().isNone() ? TupleDomain.none() : TupleDomain.withColumnDomains(remaining);
         return Optional.of(new ConstraintApplicationResult<>(
-                new JitTableHandle(newBase, predicates, sources, Optional.empty()), remainingFilter, constraint.getExpression(), false));
+                new JitTableHandle(newBase, predicates, sources, Optional.empty()), remainingFilter, expression, false));
     }
 
-    /** A domain as predicates: one range over a null-free numeric or date column; else null. */
-    private static List<JitPredicate> predicates(IcebergColumnHandle column, Domain domain, IcebergTables.Snapshot snapshot) {
+    /** A clause's bounds without its number, to compare clauses. */
+    private static List<List<Object>> signature(List<JitPredicate> clause) {
+        List<List<Object>> out = new ArrayList<>();
+        for (JitPredicate p : clause) {
+            out.add(List.of(p.column(), p.group() & 0xFFFF, p.op(), p.constant(), p.bits()));
+        }
+        return out;
+    }
+
+    /** The column of {@code column LIKE 'prefix%'}, a base varchar column; else null. */
+    private static IcebergColumnHandle likeColumn(ConnectorExpression e, Map<String, ColumnHandle> assignments) {
+        if (e instanceof Call call && call.getFunctionName().equals(LIKE_FUNCTION_NAME) && call.getArguments().size() == 2
+                && call.getArguments().get(0) instanceof Variable v && assignments.get(v.getName()) instanceof IcebergColumnHandle column
+                && column.isBaseColumn() && column.getType() instanceof VarcharType) {
+            return column;
+        }
+        return null;
+    }
+
+    /**
+     * {@code LIKE 'prefix%'}, with no other wildcard and no escape, as one clause {@code >= prefix AND
+     * < next}, {@code next} the smallest string after every string with the prefix; else null.
+     */
+    private static List<JitPredicate> likePrefix(IcebergColumnHandle column, ConnectorExpression like, IcebergTables.Snapshot snapshot, int clause) {
+        if (!(((Call) like).getArguments().get(1) instanceof Constant c) || !(c.getValue() instanceof io.airlift.slice.Slice slice)) {
+            return null;
+        }
+        if (!snapshot.nullFree(column.getName())) {
+            return null;
+        }
+        boolean held = snapshot.columns().stream().anyMatch(x -> x.name().equals(column.getName()) && x.kind() == Handles.PACKED_STRING);
+        byte[] pattern = slice.getBytes();
+        int n = pattern.length - 1;
+        if (!held || n < 1 || n > 8 || pattern[n] != '%') {
+            return null;
+        }
+        for (int i = 0; i < n; i++) {
+            if (pattern[i] == '%' || pattern[i] == '_' || pattern[i] == 0) {
+                return null;
+            }
+        }
+        byte[] prefix = java.util.Arrays.copyOf(pattern, n);
+        int group = clause << 16;
+        List<JitPredicate> out = new ArrayList<>();
+        out.add(new JitPredicate(column.getName(), group, GE | UNSIGNED, 0, pack(prefix, 0, n)));
+        // The next string: the last byte below 0xFF incremented, the bytes after it dropped.
+        int last = n - 1;
+        while (last >= 0 && (prefix[last] & 0xFF) == 0xFF) {
+            last--;
+        }
+        if (last >= 0) {
+            byte[] next = java.util.Arrays.copyOf(prefix, last + 1);
+            next[last]++;
+            out.add(new JitPredicate(column.getName(), group, LT | UNSIGNED, 0, pack(next, 0, next.length)));
+        }
+        return out;
+    }
+
+    /**
+     * A domain as one clause of predicates, its ranges the alternatives: over a null-free numeric or
+     * date column, or a null-free string column held packed; else null.
+     *
+     * <p>A packed string is the value's first 8 bytes. Compared, unsigned, with a bound of at most 8
+     * bytes and no zero byte, it decides {@code >=} and {@code <} exactly for any value, and so a
+     * prefix ({@code LIKE 'PROMO%'} is {@code >= 'PROMO' AND < 'PROMP'}). Every other comparison
+     * needs the column's values themselves to be at most 8 bytes with no zero byte, which the device
+     * checks once per snapshot.
+     */
+    private static List<JitPredicate> predicates(IcebergColumnHandle column, Domain domain, IcebergTables.Snapshot snapshot, int clause) {
         if (!column.isBaseColumn() || !snapshot.nullFree(column.getName())) {
             return null;
         }
         Type type = column.getType();
-        if (!(type instanceof DoubleType || type instanceof BigintType || type instanceof IntegerType || type instanceof DateType)) {
+        boolean string = type instanceof VarcharType;
+        if (!(type instanceof DoubleType || type instanceof BigintType || type instanceof IntegerType || type instanceof DateType || string)) {
             return null;
         }
         if (domain.isNone() || domain.getValues().isAll() || domain.isNullAllowed()) {
             return null;
         }
         List<Range> ranges = domain.getValues().getRanges().getOrderedRanges();
-        if (ranges.size() != 1) {
+        if (ranges.size() > MAX_BOUNDS) {
             return null;
         }
-        Range range = ranges.get(0);
+        JitColumnHandle held = null;
+        if (string) {
+            for (JitColumnHandle c : snapshot.columns()) {
+                if (c.name().equals(column.getName()) && c.kind() == Handles.PACKED_STRING) {
+                    held = c;
+                }
+            }
+            if (held == null) {
+                return null;
+            }
+        }
         String name = column.getName();
         List<JitPredicate> out = new ArrayList<>();
-        if (range.isSingleValue()) {
-            out.add(new JitPredicate(name, EQ, number(range.getSingleValue())));
-            return out;
+        boolean needsFit = false;
+        for (int r = 0; r < ranges.size(); r++) {
+            Range range = ranges.get(r);
+            int group = (clause << 16) | r;
+            if (range.isSingleValue()) {
+                JitPredicate p = bound(name, group, EQ, range.getSingleValue(), string);
+                if (p == null) {
+                    return null;
+                }
+                out.add(p);
+                needsFit |= string;
+                continue;
+            }
+            if (!range.isLowUnbounded()) {
+                JitPredicate p = bound(name, group, range.isLowInclusive() ? GE : GT, range.getLowBoundedValue(), string);
+                if (p == null) {
+                    return null;
+                }
+                out.add(p);
+                needsFit |= string && !range.isLowInclusive();
+            }
+            if (!range.isHighUnbounded()) {
+                JitPredicate p = bound(name, group, range.isHighInclusive() ? LE : LT, range.getHighBoundedValue(), string);
+                if (p == null) {
+                    return null;
+                }
+                out.add(p);
+                needsFit |= string && range.isHighInclusive();
+            }
         }
-        if (!range.isLowUnbounded()) {
-            out.add(new JitPredicate(name, range.isLowInclusive() ? GE : GT, number(range.getLowBoundedValue())));
-        }
-        if (!range.isHighUnbounded()) {
-            out.add(new JitPredicate(name, range.isHighInclusive() ? LE : LT, number(range.getHighBoundedValue())));
+        if (out.isEmpty() || (needsFit && !fitsInKey(snapshot, held))) {
+            return null;
         }
         return out;
     }
 
-    private static double number(Object value) {
-        return value instanceof Double d ? d : ((Number) value).doubleValue();
+    /** One bound; for a string, null when the bound is longer than 8 bytes or holds a zero byte. */
+    private static JitPredicate bound(String column, int group, int op, Object value, boolean string) {
+        if (string) {
+            byte[] bytes = ((io.airlift.slice.Slice) value).getBytes();
+            if (bytes.length > 8) {
+                return null;
+            }
+            for (byte b : bytes) {
+                if (b == 0) {
+                    return null;
+                }
+            }
+            return new JitPredicate(column, group, op | UNSIGNED, 0, pack(bytes, 0, bytes.length));
+        }
+        if (value instanceof Double d) {
+            return new JitPredicate(column, group, op, d, 0);
+        }
+        long l = ((Number) value).longValue();
+        return new JitPredicate(column, group, op, (double) l, l);
+    }
+
+    /** A string's first 8 bytes, big-endian, zero-padded: the device's packed form of it. */
+    static long pack(byte[] bytes, int offset, int length) {
+        long packed = 0;
+        for (int b = 0; b < 8; b++) {
+            packed = (packed << 8) | (b < length ? bytes[offset + b] & 0xFFL : 0);
+        }
+        return packed;
+    }
+
+    /** Whether a column held as a long (a packed string, unsigned) passes the bound, as the device decides it. */
+    static boolean testLong(long x, JitPredicate p) {
+        int op = p.op();
+        if ((op & UNSIGNED) != 0) {
+            return compare(Long.compareUnsigned(x, p.bits()), op & ~UNSIGNED);
+        }
+        return compare(Long.compare(x, p.bits()), op);
+    }
+
+    /** Whether a column held as a double, or an int, passes the bound, as the device decides it. */
+    static boolean testDouble(double x, JitPredicate p) {
+        double k = p.constant();
+        return switch (p.op()) {
+            case EQ -> x == k;
+            case LT -> x < k;
+            case LE -> x <= k;
+            case GT -> x > k;
+            case GE -> x >= k;
+            default -> false;
+        };
+    }
+
+    private static boolean compare(int c, int op) {
+        return switch (op) {
+            case EQ -> c == 0;
+            case LT -> c < 0;
+            case LE -> c <= 0;
+            case GT -> c > 0;
+            case GE -> c >= 0;
+            default -> false;
+        };
     }
 
     private Optional<ProjectionApplicationResult<ConnectorTableHandle>> applyProjection(
@@ -250,6 +457,9 @@ final class JitMetadata implements InvocationHandler {
         }
         boolean ownColumns = assignments.values().stream().anyMatch(JitColumnHandle.class::isInstance);
         IcebergTables.Snapshot snapshot = snapshot(JitTableHandle.base(handle));
+        if (snapshot != null && snapshot.deletes()) {
+            snapshot = null;
+        }
         List<ConnectorExpression> newProjections = new ArrayList<>();
         Map<String, Assignment> newAssignments = new LinkedHashMap<>();
         Map<String, ColumnHandle> sources = new LinkedHashMap<>(jit == null ? Map.of() : jit.sources());
