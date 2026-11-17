@@ -49,6 +49,7 @@ public final class JoinTable implements AutoCloseable {
         final LongArray longs;
         final DoubleArray doubles;
         final ByteArray valid;
+        final ByteArray lengths;
         final IntArray params = new IntArray(Kernels.P_SIZE);
         final IntArray tooLong;
         final int[] numericFiles;
@@ -110,6 +111,7 @@ public final class JoinTable implements AutoCloseable {
             doubles = new DoubleArray(Math.max(1, nDoubles * cap));
             valid = new ByteArray(Math.max(1, (long) (numeric.size() + strings.size()) * cap));
             tooLong = new IntArray(Math.max(1, strings.size()));
+            lengths = new ByteArray(Math.max(1, (long) (nLongs + strings.size()) * cap));
             params.set(Kernels.P_ROWS, (int) rows);
             params.set(Kernels.P_CAP, cap);
         }
@@ -123,7 +125,7 @@ public final class JoinTable implements AutoCloseable {
             for (int s = 0; s < stringFiles.length; s++) {
                 graph.libraryTask(name + "Strings" + s, Cudf::readParquetStringColumns, path, new int[] {stringFiles[s]}, rowsHolder, cap, offsets,
                         chars, (long) charsStride, valid, numericFiles.length + s);
-                graph.task(name + "Pack" + s, Kernels::packStrings, context, params, offsets, chars, s, firstString + s, longs, tooLong);
+                graph.task(name + "Pack" + s, Kernels::packStrings, context, params, offsets, chars, s, firstString + s, longs, tooLong, lengths);
                 grids.addWorkerGrid("join." + name + "Pack" + s, grid(cap, Kernels.GROUP));
             }
         }
@@ -210,7 +212,7 @@ public final class JoinTable implements AutoCloseable {
         TaskGraph graph = new TaskGraph("join")
                 .transferToDevice(DataTransferMode.EVERY_EXECUTION, jp, probe.params, build.params, pPred, pConst, pBits, bPred, bConst, bBits,
                         outSpec, factorCol, factorA, factorB, fPred, fConst, fBits)
-                .transferToDevice(DataTransferMode.FIRST_EXECUTION, probe.kind, probe.slot, probe.ints, probe.longs, probe.doubles, probe.valid,
+                .transferToDevice(DataTransferMode.FIRST_EXECUTION, probe.lengths, build.lengths, probe.kind, probe.slot, probe.ints, probe.longs, probe.doubles, probe.valid,
                         probe.tooLong, build.kind, build.slot, build.ints, build.longs, build.doubles, build.valid, build.tooLong, offsets, chars,
                         bKey, order, sorted, mask, match, sel, count, dup, outD, outL);
         probe.addTasks(graph, "probe", context, offsets, chars, charsStride, grids);
@@ -219,11 +221,12 @@ public final class JoinTable implements AutoCloseable {
                 .libraryTask("sort", Cudf::sortedOrderLongs, sortSize, bKey, build.cap, order)
                 .task("gather", JoinKernels::gatherKeys, context, jp, bKey, order, sorted, dup)
                 .task("probe", kernel("probe"), context, jp, probe.kind, probe.slot, probe.ints, probe.longs, probe.doubles, pPred, pConst, pBits,
-                        build.kind, build.slot, build.ints, build.longs, build.doubles, bPred, bConst, bBits, sorted, order, mask, match)
+                        build.kind, build.slot, build.ints, build.longs, build.doubles, bPred, bConst, bBits, sorted, order, mask, match,
+                        probe.lengths, build.lengths)
                 .libraryTask("select", Cudf::selectedIndices, (int) probeRows, this.outCap, mask, sel, count)
                 .task("emit", kernel("emit"), context, jp, probe.kind, probe.slot, probe.ints, probe.longs, probe.doubles, build.kind, build.slot,
                         build.ints, build.longs, build.doubles, sel, match, count, outSpec, factorCol, factorA, factorB, fPred, fConst, fBits, outD,
-                        outL)
+                        outL, probe.lengths, build.lengths)
                 .transferToHost(DataTransferMode.EVERY_EXECUTION, count, dup, probe.tooLong, build.tooLong)
                 .transferToHost(DataTransferMode.UNDER_DEMAND, outD, outL);
         grids.addWorkerGrid("join.keys", grid(build.cap, Kernels.GROUP));

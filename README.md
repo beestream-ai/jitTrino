@@ -7,18 +7,20 @@ The `jit` connector is Trino's own Iceberg connector, created from the catalog's
 over four planner operations:
 
 - **`applyFilter`** for predicates on null-free numeric, date and string columns: ranges, `IN` lists,
-  ORs of ranges of one column, and prefix `LIKE`. The connector enforces these itself. A string is
-  compared by its first 8 bytes, packed into a long: a prefix of up to 8 bytes always (`LIKE
-  'DELIVER%'` on a column of longer strings), equality and other bounds when every value of the
-  column is at most 8 bytes (`shipmode IN ('MAIL', 'SHIP')`).
+  ORs of ranges of one column, prefix `LIKE`, and comparisons of two columns of one type
+  (`commitdate < receiptdate`). The connector enforces these itself. The device holds a string as its
+  first 8 bytes, packed into a long, and its length; against a bound of up to 8 bytes with no zero
+  byte, that decides every comparison exactly, for strings of any length (`shipinstruct = 'NONE'`,
+  `LIKE 'DELIVER%'`).
 - **`applyProjection`** for products of affine factors of DOUBLE columns, such as
   `extendedprice * (1 - discount) * (1 + tax)`.
 - **`applyAggregation`** for `sum`, `avg` and `count`, grouped by up to four columns.
 - **`applyJoin`** for inner joins on one equality of integer columns, when one side's keys are
   unique (checked once on the device) and Trino estimates at most 8M joined rows. The device filters
   both sides with their predicates, joins, and computes the projections Trino pushes onto the join:
-  products of affine factors, and prefix `LIKE` tests, which come back as BOOLEAN columns. Trino
-  computes what it cannot push, such as `CASE`, over the joined rows. TPC-H q14 runs this way.
+  products of affine factors, and tests of one column against constants (comparisons, `IN`, `LIKE`
+  prefixes, and their `AND`, `OR` and `NOT`), which come back as BOOLEAN columns. Trino computes what
+  it cannot push, such as `CASE`, over the joined rows. TPC-H q12 and q14 run this way.
 
 A pushed-down aggregation becomes one split, which the GPU answers from columns it keeps resident
 across queries. Everything else is the Iceberg connector's own code and runs at its speed: other
@@ -45,8 +47,11 @@ digits.
 | SF30 | q6 | 0.038 s | 0.479 s | 12.6x |
 | SF10, part SF10 | q14 | 0.032 s | 0.437 s | 13.7x |
 | SF30, part SF30 | q14 | 0.051 s | 0.885 s | 17.4x |
+| SF10, orders SF10 | q12 | 0.047 s | 0.324 s | 6.9x |
+| SF30, orders SF30 | q12 | 0.089 s | 0.694 s | 7.8x |
 
-q14 is best of 8. Joins of other shapes, SF10 (`bench/join.sql`, all answers the same):
+q12 and q14 are best of 8. Between runs that alternate scales the warm times vary more (q12: SF10
+0.05-0.09 s, SF30 0.09-0.12 s), since the device holds one join at a time and reloads on a switch. Joins of other shapes, SF10 (`bench/join.sql`, all answers the same):
 `count(*)` and `sum` over the join 6-18x, raw columns of both tables under `ORDER BY ... LIMIT` 7x,
 grouped by a part column 7-10x, and no matching rows at parity.
 

@@ -242,8 +242,10 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                     joinProbeColumns = probeWanted;
                     joinBuildColumns = buildWanted;
                 }
-                JoinTable.Result result = joinTable.join(probePredicates, (double[]) request.get("probeConstants"), (long[]) request.get("probeBits"),
-                        buildPredicates, (double[]) request.get("buildConstants"), (long[]) request.get("buildBits"), outputs, factors,
+                JoinTable.Result result = joinTable.join(probePredicates, (double[]) request.get("probeConstants"),
+                        remapBits((int[]) request.get("probePredicates"), (long[]) request.get("probeBits"), probeMap),
+                        buildPredicates, (double[]) request.get("buildConstants"),
+                        remapBits((int[]) request.get("buildPredicates"), (long[]) request.get("buildBits"), buildMap), outputs, factors,
                         (double[]) request.get("a"), (double[]) request.get("b"), flags, (double[]) request.get("flagConstants"),
                         (long[]) request.get("flagBits"));
                 boolean[] fits = new boolean[outputs.length / 3];
@@ -337,11 +339,22 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
         }
     }
 
+    /** A bound's bits with the other column of a column comparison mapped as its columns are. */
+    private static long[] remapBits(int[] predicates, long[] bits, int[] map) {
+        long[] out = bits.clone();
+        for (int p = 0; p < out.length; p++) {
+            if ((predicates[3 * p + 1] & Kernels.COLUMN) != 0) {
+                out[p] = map[(int) out[p]];
+            }
+        }
+        return out;
+    }
+
     private static DeviceTable.Result run(Map<String, Object> request, int[] map) {
         return resident.aggregate(
                             remap((int[]) request.get("predicates"), map, 3),
                             (double[]) request.get("constants"),
-                            (long[]) request.get("bits"),
+                            remapBits((int[]) request.get("predicates"), (long[]) request.get("bits"), map),
                             remap((int[]) request.get("keys"), map, 1),
                             remap((int[]) request.get("factors"), map, 1),
                             (double[]) request.get("a"),

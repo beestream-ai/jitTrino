@@ -134,6 +134,9 @@ final class JitConnector implements InvocationHandler {
         }
         for (JitPredicate predicate : jit.predicates()) {
             read.add(jit.sources().get(predicate.column()));
+            if (predicate.isColumnComparison()) {
+                read.add(jit.sources().get(predicate.other()));
+            }
         }
         return read;
     }

@@ -35,6 +35,8 @@ import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
  */
 final class JitJoinPageSource implements ConnectorPageSource {
 
+    private static final io.airlift.log.Logger LOG = io.airlift.log.Logger.get(JitJoinPageSource.class);
+
     private static final int PAGE_ROWS = 1 << 16;
     private static final int ONE = -1;
     private static final int NONE = -2;
@@ -116,9 +118,15 @@ final class JitJoinPageSource implements ConnectorPageSource {
         // Every column first, so that a pair's column numbers (probe, then build) are known.
         for (JitPredicate p : join.probe().predicates()) {
             probe.use(p.column());
+            if (p.isColumnComparison()) {
+                probe.use(p.other());
+            }
         }
         for (JitPredicate p : join.build().predicates()) {
             build.use(p.column());
+            if (p.isColumnComparison()) {
+                build.use(p.other());
+            }
         }
         for (ColumnHandle handle : requested) {
             JitColumnHandle c = (JitColumnHandle) handle;
@@ -324,7 +332,7 @@ final class JitJoinPageSource implements ConnectorPageSource {
             bounds[3 * p + 1] = predicate.op();
             bounds[3 * p + 2] = predicate.group();
             constants[p] = predicate.constant();
-            bits[p] = predicate.bits();
+            bits[p] = predicate.isColumnComparison() ? side.index.get(predicate.other()) : predicate.bits();
         }
         request.put(prefix + "Predicates", bounds);
         request.put(prefix + "Constants", constants);
@@ -338,7 +346,12 @@ final class JitJoinPageSource implements ConnectorPageSource {
     @Override
     public SourcePage getNextSourcePage() {
         if (pages == null) {
-            run();
+            try {
+                run();
+            } catch (RuntimeException e) {
+                LOG.warn(e, "The device failed to answer join %s", join);
+                throw e;
+            }
         }
         if (next >= pages.size()) {
             return null;

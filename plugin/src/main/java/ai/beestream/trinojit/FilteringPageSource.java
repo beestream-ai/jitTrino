@@ -37,7 +37,7 @@ final class FilteringPageSource implements ConnectorPageSource {
     private static final int STRING = 2;
 
     /** One clause: a column, and its ranges as bounds, one of which ranges must hold. */
-    private record Clause(int channel, Type type, int held, JitPredicate[] bounds, int[] rangeStart) {
+    private record Clause(int channel, Type type, int held, JitPredicate[] bounds, int[] rangeStart, int otherChannel) {
 
         /** Whether a value passes some range: {@code x} as a long (a packed string, unsigned), or {@code d} as a double. */
         boolean passes(long x, double d) {
@@ -45,6 +45,20 @@ final class FilteringPageSource implements ConnectorPageSource {
                 boolean ok = true;
                 for (int b = rangeStart[r]; b < rangeStart[r + 1] && ok; b++) {
                     ok = held == NUMBER ? JitMetadata.testDouble(d, bounds[b]) : JitMetadata.testLong(x, bounds[b]);
+                }
+                if (ok) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Whether a string, as its packed first 8 bytes and its length, passes some range. */
+        boolean passesString(long packed, int length) {
+            for (int r = 0; r < rangeStart.length - 1; r++) {
+                boolean ok = true;
+                for (int b = rangeStart[r]; b < rangeStart[r + 1] && ok; b++) {
+                    ok = JitMetadata.testString(packed, length, bounds[b]);
                 }
                 if (ok) {
                     return true;
@@ -63,14 +77,40 @@ final class FilteringPageSource implements ConnectorPageSource {
                     if (block instanceof VariableWidthBlock v) {
                         io.airlift.slice.Slice raw = v.getRawSlice();
                         int length = v.getSliceLength(position);
-                        yield passes(JitMetadata.pack(raw.byteArray(), raw.byteArrayOffset() + v.getRawSliceOffset(position), Math.min(8, length)), 0);
+                        yield passesString(JitMetadata.pack(raw.byteArray(), raw.byteArrayOffset() + v.getRawSliceOffset(position), Math.min(8, length)), length);
                     }
                     io.airlift.slice.Slice slice = type.getSlice(block, position);
-                    yield passes(JitMetadata.pack(slice.byteArray(), slice.byteArrayOffset(), Math.min(8, slice.length())), 0);
+                    yield passesString(JitMetadata.pack(slice.byteArray(), slice.byteArrayOffset(), Math.min(8, slice.length())), slice.length());
                 }
                 case LONG -> passes(type.getLong(block, position), 0);
                 default -> passes(0, type instanceof DoubleType ? DOUBLE.getDouble(block, position) : type.getLong(block, position));
             };
+        }
+
+        /** Keeps the selected positions where the comparison of two columns holds. */
+        int filterColumns(Block block, Block other, int[] selected, int n) {
+            int op = bounds[0].op() & ~JitMetadata.COLUMN;
+            int kept = 0;
+            for (int i = 0; i < n; i++) {
+                int position = selected[i];
+                if (block.isNull(position) || other.isNull(position)) {
+                    continue;
+                }
+                boolean ok;
+                if (held == NUMBER && type instanceof DoubleType) {
+                    double x = DOUBLE.getDouble(block, position);
+                    double y = DOUBLE.getDouble(other, position);
+                    ok = JitMetadata.testDouble(x, new JitPredicate("", 0, op, y, 0));
+                } else {
+                    long x = type.getLong(block, position);
+                    long y = type.getLong(other, position);
+                    ok = JitMetadata.testLong(x, new JitPredicate("", 0, op, 0, y));
+                }
+                if (ok) {
+                    selected[kept++] = position;
+                }
+            }
+            return kept;
         }
 
         /** Keeps the selected positions that pass; returns how many remain. */
@@ -136,8 +176,10 @@ final class FilteringPageSource implements ConnectorPageSource {
             ColumnHandle column = table.sources().get(all.get(p).column());
             Type type = ((io.trino.plugin.iceberg.IcebergColumnHandle) column).getType();
             int held = type instanceof VarcharType ? STRING : type instanceof BigintType ? LONG : NUMBER;
+            JitPredicate first = all.get(p);
+            int otherChannel = first.isColumnComparison() ? read.indexOf(table.sources().get(first.other())) : -1;
             list.add(new Clause(read.indexOf(column), type, held, all.subList(p, q).toArray(new JitPredicate[0]),
-                    starts.stream().mapToInt(Integer::intValue).toArray()));
+                    starts.stream().mapToInt(Integer::intValue).toArray(), otherChannel));
             p = q;
         }
         clauses = list.toArray(new Clause[0]);
@@ -181,7 +223,10 @@ final class FilteringPageSource implements ConnectorPageSource {
         // only where it still matters.
         int selected = rows;
         for (int c = 0; c < clauses.length && selected > 0; c++) {
-            selected = clauses[c].filter(page.getBlock(clauses[c].channel()), positions, selected);
+            Clause clause = clauses[c];
+            selected = clause.otherChannel() >= 0
+                    ? clause.filterColumns(page.getBlock(clause.channel()), page.getBlock(clause.otherChannel()), positions, selected)
+                    : clause.filter(page.getBlock(clause.channel()), positions, selected);
         }
         if (selected < rows) {
             page.selectPositions(positions, 0, selected);

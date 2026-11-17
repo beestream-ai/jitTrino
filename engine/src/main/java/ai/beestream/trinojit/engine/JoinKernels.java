@@ -86,14 +86,14 @@ final class JoinKernels {
     static void probe(KernelContext context, IntArray jp, IntArray pKind, IntArray pSlot, IntArray pInts, LongArray pLongs, DoubleArray pDoubles,
             IntArray pPred, DoubleArray pConst, LongArray pBits, IntArray bKind, IntArray bSlot, IntArray bInts, LongArray bLongs,
             DoubleArray bDoubles, IntArray bPred, DoubleArray bConst, LongArray bBits, LongArray sorted, IntArray order, ByteArray mask,
-            IntArray match) {
+            IntArray match, ByteArray pLengths, ByteArray bLengths) {
         int i = context.globalIdx;
         int rows = jp.get(J_PROBE_ROWS);
         if (i < rows) {
             int m = 0;
             if (jp.get(J_MODE) == QUERY) {
                 int pCap = jp.get(J_PROBE_CAP);
-                if (Kernels.passes(i, pCap, jp.get(J_PROBE_PREDS), pKind, pSlot, pPred, pConst, pBits, pInts, pLongs, pDoubles) == 1) {
+                if (Kernels.passes(i, pCap, jp.get(J_PROBE_PREDS), pKind, pSlot, pLengths, pPred, pConst, pBits, pInts, pLongs, pDoubles) == 1) {
                     long k = key(jp.get(J_PROBE_KEY), i, pCap, pKind, pSlot, pInts, pLongs);
                     int n = jp.get(J_BUILD_ROWS);
                     int lo = 0;
@@ -108,7 +108,7 @@ final class JoinKernels {
                     }
                     if (lo < n && sorted.get(lo) == k) {
                         int d = order.get(lo);
-                        if (Kernels.passes(d, jp.get(J_BUILD_CAP), jp.get(J_BUILD_PREDS), bKind, bSlot, bPred, bConst, bBits, bInts, bLongs,
+                        if (Kernels.passes(d, jp.get(J_BUILD_CAP), jp.get(J_BUILD_PREDS), bKind, bSlot, bLengths, bPred, bConst, bBits, bInts, bLongs,
                                 bDoubles) == 1) {
                             m = 1;
                             match.set(i, d);
@@ -149,7 +149,7 @@ final class JoinKernels {
     /** Whether the pair passes flag bound {@code p}, compared as {@link Kernels#bound} compares. */
     static int flagBound(int p, int i, int d, IntArray jp, IntArray pKind, IntArray pSlot, IntArray pInts, LongArray pLongs,
             DoubleArray pDoubles, IntArray bKind, IntArray bSlot, IntArray bInts, LongArray bLongs, DoubleArray bDoubles, IntArray fPred,
-            DoubleArray fConst, LongArray fBits) {
+            DoubleArray fConst, LongArray fBits, ByteArray pLengths, ByteArray bLengths) {
         int c = fPred.get(3 * p);
         int op = fPred.get(3 * p + 1);
         int nP = jp.get(J_PROBE_COLUMNS);
@@ -163,12 +163,25 @@ final class JoinKernels {
         if (kind == Kernels.LONG) {
             long x = pairLong(c, i, d, jp, pKind, pSlot, pInts, pLongs, bKind, bSlot, bInts, bLongs);
             long k = fBits.get(p);
+            int string = 0;
             if (op >= Kernels.UNSIGNED) {
                 x = x ^ Long.MIN_VALUE;
                 k = k ^ Long.MIN_VALUE;
                 op = op - Kernels.UNSIGNED;
+                string = 1;
             }
             cmp = x < k ? -1 : (x > k ? 1 : 0);
+            if (string == 1 && cmp == 0) {
+                int length;
+                if (c < nP) {
+                    length = pLengths.get(pSlot.get(c) * jp.get(J_PROBE_CAP) + i) & 0xFF;
+                } else {
+                    length = bLengths.get(bSlot.get(c - nP) * jp.get(J_BUILD_CAP) + d) & 0xFF;
+                }
+                if (length > fConst.get(p)) {
+                    cmp = 1;
+                }
+            }
         } else {
             double x = pairValue(c, i, d, jp, pKind, pSlot, pInts, pLongs, pDoubles, bKind, bSlot, bInts, bLongs, bDoubles);
             double k = fConst.get(p);
@@ -185,7 +198,7 @@ final class JoinKernels {
     static void emit(KernelContext context, IntArray jp, IntArray pKind, IntArray pSlot, IntArray pInts, LongArray pLongs, DoubleArray pDoubles,
             IntArray bKind, IntArray bSlot, IntArray bInts, LongArray bLongs, DoubleArray bDoubles, IntArray sel, IntArray match, IntArray count,
             IntArray outSpec, IntArray factorCol, DoubleArray factorA, DoubleArray factorB, IntArray fPred, DoubleArray fConst, LongArray fBits,
-            DoubleArray outD, LongArray outL) {
+            DoubleArray outD, LongArray outL, ByteArray pLengths, ByteArray bLengths) {
         int k = context.globalIdx;
         int outCap = jp.get(J_OUT_CAP);
         if (jp.get(J_MODE) == QUERY && k < count.get(0) && k < outCap) {
@@ -226,7 +239,7 @@ final class JoinKernels {
                         }
                         if (clauseOk == 0 && rangeOk == 1) {
                             rangeOk = flagBound(p, i, d, jp, pKind, pSlot, pInts, pLongs, pDoubles, bKind, bSlot, bInts, bLongs, bDoubles, fPred,
-                                    fConst, fBits);
+                                    fConst, fBits, pLengths, bLengths);
                         }
                     }
                     if (group >= 0 && rangeOk == 1) {

@@ -57,7 +57,7 @@ final class JitPageSource implements ConnectorPageSource {
             predicates[3 * p + 1] = predicate.op();
             predicates[3 * p + 2] = predicate.group();
             constants[p] = predicate.constant();
-            bits[p] = predicate.bits();
+            bits[p] = predicate.isColumnComparison() ? use.applyAsInt(predicate.other()) : predicate.bits();
         }
         int[] keys = new int[Math.max(1, aggregation.groupBy().size())];
         keys[0] = ONE;

@@ -164,6 +164,8 @@ public final class DeviceTable implements AutoCloseable {
         ByteArray chars = new ByteArray(Math.max(1, strings > 0 ? charsStride : 1));
         ByteArray valid = new ByteArray(Math.max(1, (long) (numeric.size() + strings) * cap));
         IntArray codes = new IntArray(Math.max(1, strings * cap));
+        // A packed string's length, at its long slot.
+        ByteArray lengths = new ByteArray(Math.max(1, (long) longSlots * cap));
         this.dict = new LongArray(Math.max(1, strings * Kernels.DICT));
         this.dictSize = new IntArray(Math.max(1, strings));
         DoubleArray partials = new DoubleArray(Kernels.DENSE_BLOCKS * Kernels.SLOTS);
@@ -177,7 +179,7 @@ public final class DeviceTable implements AutoCloseable {
                 new TaskGraph("table")
                         .transferToDevice(DataTransferMode.EVERY_EXECUTION, params, pred, predConst, predBits, keyCol, keyString, keyMult, factorCol,
                                 factorA, factorB, dict, dictSize)
-                        .transferToDevice(DataTransferMode.FIRST_EXECUTION, colKind, colSlot, intData, longData, doubleData, offsets, chars,
+                        .transferToDevice(DataTransferMode.FIRST_EXECUTION, lengths, colKind, colSlot, intData, longData, doubleData, offsets, chars,
                                 valid, codes, partials, keys, values, outKeys, outResults, groups, groupKeys, groupResults, slots, tooLong);
         // A table of string columns only (a group-key check) has no numeric read: cuDF refuses an empty one.
         if (!numeric.isEmpty()) {
@@ -189,16 +191,16 @@ public final class DeviceTable implements AutoCloseable {
             for (int s = 0; s < strings; s++) {
                 graph.libraryTask("readStrings" + s, Cudf::readParquetStringColumns, path, new int[] {stringColumns[s]}, rowsHolder, cap,
                         offsets, chars, (long) charsStride, valid, numeric.size() + s);
-                graph.task("pack" + s, Kernels::packStrings, context, params, offsets, chars, s, longs + s, longData, tooLong);
+                graph.task("pack" + s, Kernels::packStrings, context, params, offsets, chars, s, longs + s, longData, tooLong, lengths);
                 rowTasks.add("pack" + s);
             }
             graph.task("encode", Kernels::encode, context, params, longData, dict, dictSize, codes);
             rowTasks.add("encode");
         }
-        graph.task("dense", Kernels::dense, context, params, colKind, colSlot, pred, predConst, predBits, keyString, keyMult, factorCol, factorA,
+        graph.task("dense", Kernels::dense, context, params, colKind, colSlot, lengths, pred, predConst, predBits, keyString, keyMult, factorCol, factorA,
                         factorB, intData, longData, doubleData, codes, partials)
                 .task("reduce", Kernels::reduceSlots, context, params, partials, slots)
-                .task("evaluate", Kernels::evaluate, context, params, colKind, colSlot, pred, predConst, predBits, keyCol, factorCol, factorA,
+                .task("evaluate", Kernels::evaluate, context, params, colKind, colSlot, lengths, pred, predConst, predBits, keyCol, factorCol, factorA,
                         factorB, intData, longData, doubleData, keys, values)
                 .libraryTask("aggregate", Cudf::groupAggregateLongs, groupSize, CudfAggregation.SUM.code(), keys, values, chunk, outKeys,
                         outResults, groups)
