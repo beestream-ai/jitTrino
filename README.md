@@ -1,29 +1,33 @@
-# trino-jit
+# jitTrino
 
 Trino's Iceberg connector, with filtered aggregations answered on an NVIDIA GPU through
-[TornadoVM](https://github.com/beehive-lab/TornadoVM) and cuDF.
+[TornadoVM](https://github.com/beehive-lab/TornadoVM) and RAPIDS libcudf.
 
 The `jit` connector is Trino's own Iceberg connector, created from the catalog's properties. It takes
 over three planner operations:
 
-- **`applyFilter`** for single-range predicates on null-free numeric and date columns;
+- **`applyFilter`** for single-range predicates on null-free numeric and date columns. The connector
+  enforces these itself.
 - **`applyProjection`** for products of affine factors of DOUBLE columns, such as
-  `extendedprice * (1 - discount) * (1 + tax)`;
+  `extendedprice * (1 - discount) * (1 + tax)`.
 - **`applyAggregation`** for `sum`, `avg` and `count`, grouped by up to four columns.
 
-A pushed-down aggregation becomes one split that the GPU answers from columns it keeps resident
+A pushed-down aggregation becomes one split, which the GPU answers from columns it keeps resident
 across queries. Everything else is the Iceberg connector's own code and runs at its speed: other
 queries, writes, time travel, metadata tables, and tables with delete files. When this connector
 claimed a predicate but the aggregation was not pushed down, it filters the rows of Iceberg's scan
 itself.
 
+Upstream, the connector is proposed to Trino as trinodb/trino#32184. The class-path hook it needs is
+trinodb/trino#32183.
+
 ## Results
 
 TPC-H lineitem, written by Trino into Iceberg (Parquet, zstd). The `jit` and `iceberg` catalogs read
-the same tables on the same server (Trino 484, single node, 32-core host, RTX 4090, JDK 25,
-TornadoVM 8.1.0). Times are warm: best of 5 runs after one warm-up, one query at a time. The
-answers are the same, with numbers equal to within 1e-9 relative, since sums in a different order
-differ in the last digits.
+the same tables on the same server: Trino 484, single node, 32-core host, RTX 4090, JDK 25, TornadoVM
+8.1.0. Times are warm: best of 5 runs after one warm-up, one query at a time. The answers are the
+same, with numbers equal to within 1e-9 relative, since sums in a different order differ in the last
+digits.
 
 | Scale | Query | jit | iceberg | Speed-up |
 |---|---|---:|---:|---:|
@@ -38,91 +42,163 @@ than 8 bytes, and tables with delete files (`bench/fallback.sql`, `bench/edge.sq
 The first query of a table also loads its columns onto the device, which takes about a second at
 SF10.
 
-## Setting up TornadoVM and libcudf
+## How to run it
 
-These steps were checked on Linux x86_64 with NVIDIA driver 610 and an RTX 4090.
+The steps below take a Linux x86_64 machine with an NVIDIA GPU from nothing to the results above.
+They were checked with NVIDIA driver 610 (CUDA 13) and an RTX 4090. Each step names what it needs
+from the ones before it.
 
-**1. JDK 25 and Trino 484.** Trino 484 needs JDK 25. Unpack `trino-server-484.tar.gz` from Maven
-Central (`io.trino:trino-server:484`).
+### 1. Prerequisites
 
-**2. libcudf 26.08 for CUDA 13.** Use the RAPIDS wheels, unpacked into one directory; nothing else
-is installed:
+- **NVIDIA GPU and driver:** `nvidia-smi` must work, and the driver must support CUDA 13.
+- **JDK 25** for Trino 484, for example `sdk install java 25.0.2-open`.
+- **Maven 3.9+** and **Python 3** (for downloading the libcudf wheels).
+- **About 5 GB of disk** for Trino and libcudf, plus the data: about 1.5 GB at SF10, 4.5 GB at SF30.
 
-```bash
-export CUDF_DIR=$HOME/cudf-cu13
-mkdir -p $CUDF_DIR/wheels
-python3 -m pip download --only-binary=:all: --python-version 3.12 \
-    --platform manylinux_2_28_x86_64 --platform manylinux_2_17_x86_64 \
-    --extra-index-url https://pypi.nvidia.com -d $CUDF_DIR/wheels "libcudf-cu13==26.8.*"
-for w in $CUDF_DIR/wheels/*.whl; do python3 -m zipfile -e "$w" $CUDF_DIR; done
-find $CUDF_DIR -name '*.so*' -type f -printf '%h\n' | sort -u | paste -sd: > $CUDF_DIR/ld_library_path
-```
+### 2. TornadoVM
 
-**3. The TornadoVM 8.1.0 SDK for JDK 22+ with CUDA.** The released SDK is enough here:
+Install the TornadoVM 8.1.0 SDK for JDK 22+ with CUDA:
 
 ```bash
-sdk install tornadovm 8.1.0-jdk22plus-cuda       # SDKMAN
-export TORNADOVM_HOME=$HOME/.sdkman/candidates/tornadovm/8.1.0-jdk22plus-cuda
-ls $TORNADOVM_HOME/lib/libtornado-cudf.so        # the cuDF tasks are built in
+sdk install tornadovm 8.1.0-jdk22plus-cuda
+export JITTRINO_TORNADOVM_HOME=$HOME/.sdkman/candidates/tornadovm/8.1.0-jdk22plus-cuda
+ls $JITTRINO_TORNADOVM_HOME/lib/libtornado-cudf.so     # the cuDF tasks ship with the SDK
 ```
 
-Point `TORNADOVM_HOME` at this versioned directory, not at SDKMAN's `current`, which follows the last
-install.
+Point at the versioned directory, not at SDKMAN's `current`, which follows whatever was installed
+last. The scripts read `JITTRINO_TORNADOVM_HOME`; if it is unset, they use the path above.
 
-## Building and installing
+### 3. libcudf
 
 ```bash
-cd engine && mvn package && cd ..        # the device engine (TornadoVM, cuDF)
-cd plugin && mvn package && cd ..        # the Trino connector
-
-JITTRINO_TORNADOVM_HOME=$TORNADOVM_HOME CUDF_LD=$(cat $CUDF_DIR/ld_library_path) \
-DEVICE_MEMORY=22GB scripts/deploy.sh /path/to/trino-server-484 /path/to/iceberg/warehouse
+source scripts/cudf-env.sh            # installs libcudf-cu13 26.08 into ~/.jittrino/cudf, once
 ```
 
-`scripts/deploy.sh` does the following, which you can also do by hand:
+The script downloads the RAPIDS wheels from `pypi.nvidia.com` and unpacks them; it installs nothing
+else. It puts the libraries on `LD_LIBRARY_PATH` of the current shell, and writes their directories
+to `~/.jittrino/cudf/ld_library_path`, where `scripts/deploy.sh` reads them.
 
-- **`plugin/jit/`**: the Iceberg plugin's jars, without `trino-iceberg-*-services.jar` (else the
-  `iceberg` connector is registered twice), plus `trino-jit-*.jar`.
-- **`lib/`**: `trino-jit-engine-*.jar`. A plugin's class loader cannot see TornadoVM, so the engine
-  sits on the server's class path, and the connector reaches it through JDK types only.
-- **`etc/jvm.config`**: TornadoVM's argument file and its device memory, appended:
+### 4. A Trino 484 server
+
+```bash
+scripts/setup-trino.sh ~/jittrino-env 24G
+```
+
+This downloads Trino 484 and its JDBC driver into `~/jittrino-env`. It configures a single-node server
+on port 8085 with a 24 GB heap, and two catalogs over one Iceberg warehouse in
+`~/jittrino-env/warehouse`:
+- `tpch`, the TPC-H data generator;
+- `iceberg`, the stock Iceberg connector with a local file metastore.
+
+### 5. Build and deploy jitTrino
+
+```bash
+(cd engine && mvn -q package)         # the device engine: TornadoVM kernels and cuDF tasks
+(cd plugin && mvn -q package)         # the Trino connector
+DEVICE_MEMORY=20GB scripts/deploy.sh ~/jittrino-env/trino-server-484 ~/jittrino-env/warehouse
+```
+
+`scripts/deploy.sh` installs the connector and restarts the server. It does the following:
+
+- **`plugin/jit/`:** the stock Iceberg plugin's jars, plus `trino-jit-*.jar`. It drops
+  `trino-iceberg-*-services.jar`, which would register the `iceberg` connector a second time.
+- **`lib/`:** `trino-jit-engine-*.jar`. A plugin's class loader cannot see TornadoVM, so the engine
+  sits on the server's class path, and the connector reaches it through JDK types.
+- **`etc/jvm.config`:** appends TornadoVM's argument file and the GPU memory TornadoVM may use:
   ```
   @/path/to/tornadovm-8.1.0-jdk22plus-cuda/tornado-argfile
-  -Dtornado.device.memory=22GB
+  -Dtornado.device.memory=20GB
   ```
-- **`etc/catalog/jit.properties`**: the `iceberg` catalog's properties with `connector.name=jit`,
-  plus `jit.warehouse`, the warehouse directory the device reads data files from.
-- **Starting the server**: `bin/launcher restart`, with `LD_LIBRARY_PATH` holding the libcudf
-  directories from step 2, and `JAVA_HOME` set to JDK 25.
+- **`etc/catalog/jit.properties`:** the `iceberg` catalog's properties with `connector.name=jit`,
+  plus `jit.warehouse`, the directory the device reads data files from.
+- **Restart:** restarts the server with `JAVA_HOME` set to JDK 25 and `LD_LIBRARY_PATH` holding
+  libcudf.
 
-Then query the `jit` catalog as you would the `iceberg` one:
+When the script prints the server's `/v1/info` with `"starting":false`, the server is up.
 
-```sql
-SELECT returnflag, linestatus, sum(extendedprice * (1 - discount))
-FROM jit.tpch.lineitem
-WHERE shipdate <= DATE '1998-09-02'
-GROUP BY returnflag, linestatus;
-```
-
-`EXPLAIN` shows a pushed-down aggregation as a table scan of a `JitTableHandle` with its
-`aggregation` set.
-
-## Checking it
-
-`bench/compare.sh` runs every query of a file on both catalogs, compares the rows, and reports the
-warm times:
+### 6. Load TPC-H data
 
 ```bash
-bench/compare.sh bench/tpch.sql lineitem_sf10
-bench/compare.sh bench/fallback.sql lineitem_sf10
+scripts/load-tpch.sh ~/jittrino-env 10        # iceberg.tpch.lineitem_sf10, 60M rows, about 30 s
+scripts/load-tpch.sh ~/jittrino-env 30        # optional: lineitem_sf30, 180M rows
 ```
+
+Trino's `tpch` connector names columns without the `l_` prefix and makes prices DOUBLE.
+
+### 7. Run queries
+
+Any JDBC client works. `bench/Q.java` is a small runner that prints rows and times, with
+`-Drepeat=N` to run each query N times:
+
+```bash
+cd bench
+java -Durl="jdbc:trino://127.0.0.1:8085/jit/tpch?user=me" -Drepeat=3 \
+     -cp ~/jittrino-env/trino-jdbc-484.jar Q.java "$(cat q1.sql)"
+```
+
+`EXPLAIN` shows where a query runs. A pushed-down aggregation is a table scan of a `JitTableHandle`
+whose `aggregation` is set:
+
+```bash
+java -Durl="jdbc:trino://127.0.0.1:8085/jit/tpch?user=me" -cp ~/jittrino-env/trino-jdbc-484.jar \
+     Q.java "EXPLAIN $(cat q6.sql)"
+```
+
+### 8. Compare with the Iceberg connector
+
+`bench/compare.sh` runs every query of a file on both catalogs. It checks that the rows are the
+same, with numbers equal to within 1e-9 relative, and reports the warm times. In the file, `@T`
+stands for the table:
+
+```bash
+bench/compare.sh bench/tpch.sql lineitem_sf10        # q1, q6
+bench/compare.sh bench/fallback.sql lineitem_sf10    # queries that stay with Iceberg
+bench/compare.sh bench/edge.sql lineitem_sf10        # group-key shapes, long strings
+REPEAT=5 bench/compare.sh bench/tpch.sql lineitem_sf30
+```
+
+The script reads the JDBC jar from `env/trino-jdbc-484.jar`, next to `bench/`. Link it once:
+`ln -s ~/jittrino-env env`.
+
+## With TornadoVM shared with plugins (trinodb/trino#32183)
+
+The hook PR adds a `plugin.shared-packages` server property. On a Trino that has it, the engine can
+ship inside the plugin, and the server's `lib/` stays untouched:
+
+1. **Engine jar:** copy `trino-jit-engine-*.jar` to `plugin/jit/` instead of `lib/`.
+2. **Server property:** add to `etc/config.properties`:
+   ```properties
+   plugin.shared-packages=uk.ac.manchester.tornado.
+   ```
+
+The connector looks for the engine in its own class loader first. Stock Trino 484 refuses the
+property, so use the `lib/` layout of step 5 there.
+
+## Troubleshooting
+
+- **`Connector 'iceberg' is already registered` at startup:** `plugin/jit/` still holds
+  `trino-iceberg-*-services.jar`. Run `scripts/deploy.sh` again, or delete that jar.
+- **`Invalid memory configuration ... cannot be larger than the available heap memory`:**
+  `query.max-memory-per-node` plus the heap headroom (30% of the heap) exceeds `-Xmx`. Lower the
+  former in `etc/config.properties`.
+- **Every query runs at the Iceberg connector's speed:**
+  - Check the server log, `node/var/log/server.log`, for `stays with Iceberg`. It gives the reason.
+  - Check that `jvm.config` names the TornadoVM argument file.
+  - Check that the server's `LD_LIBRARY_PATH` holds libcudf.
+- **`TornadoVM ... Recover option disabled` or `CUDA_ERROR_*` in a query error:** the GPU failed,
+  for example out of memory. Restart the server, and lower `DEVICE_MEMORY` or use a smaller table.
+  The device keeps one table resident at a time.
+- **`TORNADOVM_HOME` points at an old SDK:** SDKMAN's `current` follows the last install. Set
+  `JITTRINO_TORNADOVM_HOME` to the versioned 8.1.0 directory.
 
 ## Limits
 
-- Local files only (the Iceberg warehouse on the server's file system).
-- One table at a time is resident on the device, with the columns its queries used. A query on
-  another table loads that one instead.
-- Group keys: INT, BIGINT, DATE, and strings of up to 8 bytes. Values: DOUBLE. Predicates: one range
-  per column.
-- DECIMAL columns are not taken. TPC-H data generated with Trino's `tpch` connector defaults to
-  DOUBLE.
+- **Local files only:** the Iceberg warehouse must be on the server's file system.
+- **One resident table:** the device keeps one table at a time, with the columns its queries used.
+  A query on another table loads that one instead.
+- **Supported shapes:**
+  - group keys: INT, BIGINT, DATE, and strings of up to 8 bytes;
+  - values: DOUBLE;
+  - predicates: one range per column.
+- **DECIMAL columns are not taken.** TPC-H data from Trino's `tpch` connector defaults to DOUBLE.
+- **Single-node:** measured on a single-node server.

@@ -11,7 +11,7 @@ SERVER=$1
 WAREHOUSE=$2
 JAVA_HOME=${JITTRINO_JAVA_HOME:-$HOME/.sdkman/candidates/java/25.0.2-open}
 TORNADOVM_HOME=${JITTRINO_TORNADOVM_HOME:-$HOME/.sdkman/candidates/tornadovm/8.1.0-jdk22plus-cuda}
-CUDF_LD=${CUDF_LD:-$(cat "$HOME/iceberg-gpu/cudf-root-cu13/ld_library_path")}
+CUDF_LD=${CUDF_LD:-$(cat "${CUDF_DIR:-$HOME/.jittrino/cudf}/ld_library_path")}
 
 rm -rf "$SERVER/plugin/jit"
 mkdir -p "$SERVER/plugin/jit"
