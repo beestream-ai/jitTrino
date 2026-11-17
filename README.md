@@ -6,8 +6,11 @@ Trino's Iceberg connector, with filtered aggregations answered on an NVIDIA GPU 
 The `jit` connector is Trino's own Iceberg connector, created from the catalog's properties. It takes
 over three planner operations:
 
-- **`applyFilter`** for single-range predicates on null-free numeric and date columns. The connector
-  enforces these itself.
+- **`applyFilter`** for predicates on null-free numeric, date and string columns: ranges, `IN` lists,
+  ORs of ranges of one column, and prefix `LIKE`. The connector enforces these itself. A string is
+  compared by its first 8 bytes, packed into a long: a prefix of up to 8 bytes always (`LIKE
+  'DELIVER%'` on a column of longer strings), equality and other bounds when every value of the
+  column is at most 8 bytes (`shipmode IN ('MAIL', 'SHIP')`).
 - **`applyProjection`** for products of affine factors of DOUBLE columns, such as
   `extendedprice * (1 - discount) * (1 + tax)`.
 - **`applyAggregation`** for `sum`, `avg` and `count`, grouped by up to four columns.
@@ -36,9 +39,23 @@ digits.
 | SF30 (180M rows) | q1 | 0.087 s | 0.993 s | 11.4x |
 | SF30 | q6 | 0.038 s | 0.479 s | 12.6x |
 
-Queries the device does not take run at the Iceberg connector's speed, within a few percent:
-`ORDER BY ... LIMIT`, `min`/`max`, `IN` lists, `LIKE`, `approx_distinct`, string group keys longer
-than 8 bytes, and tables with delete files (`bench/fallback.sql`, `bench/edge.sql`, `bench/del.sql`).
+Filters beyond a single range, SF10 (`bench/predicates.sql`, best of 5):
+
+| Query | jit | iceberg | Speed-up |
+|---|---:|---:|---:|
+| `count(*), sum(extendedprice) WHERE shipmode = 'SHIP'` | 0.023 s | 0.131 s | 5.7x |
+| `returnflag, sum(quantity) WHERE shipmode IN ('MAIL', 'SHIP') AND shipdate in 1994 GROUP BY returnflag` | 0.032 s | 0.130 s | 4.1x |
+| `count(*), sum(extendedprice * (1 - discount)) WHERE shipinstruct LIKE 'DELIVER%'` | 0.024 s | 0.162 s | 6.8x |
+| `count(*), avg(discount) WHERE quantity IN (1, 7, 13, 49)` | 0.020 s | 0.121 s | 6.1x |
+| `count(*), sum(quantity) WHERE shipdate < '1992-06-01' OR shipdate >= '1998-09-01'` | 0.020 s | 0.093 s | 4.7x |
+| `linestatus, count(*) WHERE orderkey BETWEEN 1e6 AND 2e6 OR orderkey > 59e6 GROUP BY linestatus` | 0.025 s | 0.101 s | 4.0x |
+
+Queries the device does not take run on the Iceberg connector: `min`/`max`, `LIKE` other than a
+prefix, `approx_distinct`, string group keys longer than 8 bytes, string columns of more than 2 GB,
+and tables with delete files (`bench/fallback.sql`, `bench/edge.sql`, `bench/del.sql`). Most run at
+its speed. A scan that is not aggregated, such as `ORDER BY ... LIMIT`, under predicates this
+connector claimed is filtered by this connector on the CPU, which is up to about 20% slower than
+Trino's compiled filter (0.19 s against 0.16 s for `bench/fallback.sql`'s second query).
 The first query of a table also loads its columns onto the device, which takes about a second at
 SF10.
 
