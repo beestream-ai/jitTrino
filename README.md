@@ -18,8 +18,8 @@ queries, writes, time travel, metadata tables, and tables with delete files. Whe
 claimed a predicate but the aggregation was not pushed down, it filters the rows of Iceberg's scan
 itself.
 
-Upstream, the connector is proposed to Trino as trinodb/trino#32184. The class-path hook it needs is
-trinodb/trino#32183.
+Upstream, the connector is proposed to Trino as trinodb/trino#32191. The class-path hook it needs is
+trinodb/trino#32190.
 
 ## Results
 
@@ -160,7 +160,7 @@ REPEAT=5 bench/compare.sh bench/tpch.sql lineitem_sf30
 The script reads the JDBC jar from `env/trino-jdbc-484.jar`, next to `bench/`. Link it once:
 `ln -s ~/jittrino-env env`.
 
-## With TornadoVM shared with plugins (trinodb/trino#32183)
+## With TornadoVM shared with plugins (trinodb/trino#32190)
 
 The hook PR adds a `plugin.shared-packages` server property. On a Trino that has it, the engine can
 ship inside the plugin, and the server's `lib/` stays untouched:
