@@ -48,24 +48,27 @@ digits.
 
 | Scale | Query | jit | iceberg | Speed-up |
 |---|---|---:|---:|---:|
-| SF10 (60M rows) | q1 | 0.042 s | 0.437 s | 10.4x |
-| SF10 | q6 | 0.022 s | 0.183 s | 8.3x |
-| SF30 (180M rows) | q1 | 0.087 s | 0.993 s | 11.4x |
-| SF30 | q6 | 0.038 s | 0.479 s | 12.6x |
-| SF10, part SF10 | q14 | 0.032 s | 0.437 s | 13.7x |
-| SF30, part SF30 | q14 | 0.051 s | 0.885 s | 17.4x |
-| SF10, orders SF10 | q12 | 0.047 s | 0.324 s | 6.9x |
-| SF30, orders SF30 | q12 | 0.089 s | 0.694 s | 7.8x |
-| SF10, orders and customer SF10 | q3 | 0.064 s | 0.725 s | 11.3x |
+| SF10 (60M rows) | q1 | 0.032-0.068 s | 0.415-0.423 s | 6-13x |
+| SF10 | q6 | 0.020-0.031 s | 0.168-0.211 s | 7-8x |
+| SF30 (180M rows) | q1 | 0.061 s | 0.973 s | 16x |
+| SF30 | q6 | 0.034 s | 0.494 s | 14.5x |
+| SF10, part SF10 | q14 | 0.034-0.055 s | 0.436-0.483 s | 9-13x |
+| SF30, part SF30 | q14 | 0.053 s | 0.919-0.933 s | 17x |
+| SF10, orders SF10 | q12 | 0.053-0.059 s | 0.342-0.392 s | 6.5x |
+| SF30, orders SF30 | q12 | 0.083 s | 0.726 s | 8.7x |
+| SF10, orders and customer SF10 | q3 | 0.064-0.080 s | 0.725-0.797 s | 10-11x |
+| SF30, orders and customer SF30 | q3 | 1.886 s | 1.893 s | 1.0x (stays with Trino) |
 
-At SF30, q3 stays with Trino (1.78 s against Iceberg's 1.77 s): its filtered lineitem side is
-estimated at about 97M rows, above the 64M bound.
+Ranges are the best of 5 in two passes over every query set on 2026-11-18, SF10 sets first and then
+SF30. At SF30, q3 stays with Trino: its filtered lineitem side is estimated at about 97M rows,
+above the 64M bound. The device keeps up to three joins and one aggregation table resident; when
+memory runs out (on the device, or the JVM's direct memory, where TornadoVM's arrays live), the
+engine frees the other resident tables and retries.
 
 `min` and `max` (`bench/minmax.sql`, SF10): 4-9x, such as `linenumber, min(receiptdate),
 max(commitdate), avg(tax) GROUP BY linenumber` at 0.037 s against 0.218 s.
 
-q12 and q14 are best of 8. Between runs that alternate scales the warm times vary more (q12: SF10
-0.05-0.09 s, SF30 0.09-0.12 s), since the device holds one join at a time and reloads on a switch. Joins of other shapes, SF10 (`bench/join.sql`, all answers the same):
+Joins of other shapes, SF10 (`bench/join.sql`, all answers the same):
 `count(*)` and `sum` over the join 6-18x, raw columns of both tables under `ORDER BY ... LIMIT` 7x,
 grouped by a part column 7-10x, and no matching rows at parity.
 

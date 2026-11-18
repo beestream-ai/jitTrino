@@ -100,15 +100,19 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                     reply.put("keys", result.keys());
                     reply.put("sums", result.sums());
                     return reply;
-                } catch (RuntimeException failure) {
+                } catch (RuntimeException | OutOfMemoryError failure) {
                     // Never keep a table whose load or query failed: its columns may not hold the data.
                     drop();
                     long needed = charsNeeded(failure);
-                    if (needed < 0 || needed < size || attempt >= MAX_ATTEMPTS) {
+                    if (attempt >= MAX_ATTEMPTS) {
                         throw failure;
                     }
-                    size = needed + needed / 8;
-                    CHARS.merge(key, size, Math::max);
+                    if (needed >= 0 && needed >= size) {
+                        size = needed + needed / 8;
+                        CHARS.merge(key, size, Math::max);
+                    } else if (!freeJoins()) {
+                        throw failure;
+                    }
                 }
             }
         }
@@ -184,6 +188,26 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                 // Gone either way.
             }
         }
+    }
+
+    /**
+     * Frees every join, current and parked, for a table that failed to load or query: device memory
+     * or the host's direct memory (TornadoVM's arrays live off the heap), perhaps. False when there
+     * was none to free.
+     */
+    private static boolean freeJoins() {
+        boolean any = joinTable != null;
+        dropJoin();
+        any |= dropParked();
+        if (any) {
+            reclaim();
+        }
+        return any;
+    }
+
+    /** Lets the collector release the off-heap memory of the arrays just dropped. */
+    private static void reclaim() {
+        System.gc();
     }
 
     /** Frees every parked join: the device's memory, perhaps, for the current one. */
@@ -344,7 +368,7 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                 reply.put("longs", result.longs());
                 reply.put("fits", fits);
                 return reply;
-            } catch (RuntimeException failure) {
+            } catch (RuntimeException | OutOfMemoryError failure) {
                 // Never keep a join whose load or query failed.
                 dropJoin();
                 if (attempt >= MAX_ATTEMPTS) {
@@ -359,10 +383,12 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                     outCap = (int) Math.min(probeRows, kept + kept / 4);
                     OUT_CAP.put(key, outCap);
                 } else if (dropParked()) {
-                    // Device memory, perhaps: free the other joins and try once more.
+                    // Memory, perhaps: free the other joins and try once more.
+                    reclaim();
                 } else if (resident != null) {
-                    // Device memory, perhaps: free the aggregation's table and try once more.
+                    // Memory, perhaps: free the aggregation's table and try once more.
                     drop();
+                    reclaim();
                 } else {
                     throw failure;
                 }
