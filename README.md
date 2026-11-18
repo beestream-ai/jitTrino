@@ -24,7 +24,10 @@ over four planner operations:
   both sides with their predicates, joins, and computes the projections Trino pushes onto the join:
   products of affine factors, and tests of one column against constants (comparisons, `IN`, `LIKE`
   prefixes, and their `AND`, `OR` and `NOT`), which come back as BOOLEAN columns. Trino computes what
-  it cannot push, such as `CASE`, over the joined rows. TPC-H q12 and q14 run this way.
+  it cannot push, such as `CASE`, over the joined rows. TPC-H q12 and q14 run this way. One side of a
+  join may itself be a join whose key is unique among its rows (TPC-H q3: lineitem probes orders
+  joined with customer): the inner join runs first and its rows go up to the device as the build.
+  Without Trino's estimate of a join's rows, it is taken when the larger side has at most 64M.
 
 A pushed-down aggregation becomes one split, which the GPU answers from columns it keeps resident
 across queries. Everything else is the Iceberg connector's own code and runs at its speed: other
@@ -53,6 +56,10 @@ digits.
 | SF30, part SF30 | q14 | 0.051 s | 0.885 s | 17.4x |
 | SF10, orders SF10 | q12 | 0.047 s | 0.324 s | 6.9x |
 | SF30, orders SF30 | q12 | 0.089 s | 0.694 s | 7.8x |
+| SF10, orders and customer SF10 | q3 | 0.064 s | 0.725 s | 11.3x |
+
+At SF30, q3 stays with Trino (1.78 s against Iceberg's 1.77 s): its filtered lineitem side is
+estimated at about 97M rows, above the 64M bound.
 
 `min` and `max` (`bench/minmax.sql`, SF10): 4-9x, such as `linenumber, min(receiptdate),
 max(commitdate), avg(tax) GROUP BY linenumber` at 0.037 s against 0.218 s.

@@ -10,6 +10,7 @@ import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.BooleanType;
@@ -70,35 +71,42 @@ final class JitJoinPageSource implements ConnectorPageSource {
         this.requested = List.copyOf(requested);
     }
 
-    /** One table of the join: the columns the device reads of it, by name, in first-use order. */
+    /**
+     * One side of a join: the columns the device reads of it, by name, in first-use order. A table's
+     * columns are its files'; a join's (a build from another join) are positions in the arrays its
+     * answer brings.
+     */
     private static final class Side {
         final IcebergTables.Snapshot snapshot;
-        final Map<String, JitColumnHandle> byName = new HashMap<>();
+        final java.util.function.Function<String, JitColumnHandle> resolve;
         final Map<String, Integer> index = new LinkedHashMap<>();
+        final Map<String, JitColumnHandle> used = new HashMap<>();
         final List<int[]> columns = new ArrayList<>();
 
-        Side(IcebergTables.Snapshot snapshot) {
+        Side(IcebergTables.Snapshot snapshot, java.util.function.Function<String, JitColumnHandle> resolve) {
             this.snapshot = snapshot;
-            for (JitColumnHandle c : snapshot.columns()) {
-                byName.put(c.name(), c);
-            }
+            this.resolve = resolve;
         }
 
         int use(String name) {
             return index.computeIfAbsent(name, n -> {
-                JitColumnHandle c = byName.get(n);
+                JitColumnHandle c = resolve.apply(n);
                 if (c == null || c.kind() < 0) {
                     throw new TrinoException(NOT_SUPPORTED, "The device does not hold column " + n);
                 }
+                used.put(n, c);
                 columns.add(new int[] {c.fileIndex(), c.kind()});
                 return columns.size() - 1;
             });
         }
 
         boolean isString(String name) {
-            return byName.get(name).kind() == Handles.PACKED_STRING;
+            return used.get(name).kind() == Handles.PACKED_STRING;
         }
     }
+
+    /** A join's answer: its rows, per requested column doubles or longs, and whether each string column is whole. */
+    private record Answer(int rows, double[][] doubles, long[][] longs, boolean[] fits, int rowOutput, Side build) {}
 
     private static IcebergTables.Snapshot snapshot(IcebergTables tables, JitTableHandle side) {
         IcebergTableHandle iceberg = (IcebergTableHandle) side.base();
@@ -109,10 +117,81 @@ final class JitJoinPageSource implements ConnectorPageSource {
         return snapshot;
     }
 
+    private static Side tableSide(IcebergTables.Snapshot snapshot) {
+        Map<String, JitColumnHandle> byName = new HashMap<>();
+        for (JitColumnHandle c : snapshot.columns()) {
+            byName.put(c.name(), c);
+        }
+        return new Side(snapshot, byName::get);
+    }
+
+    /** The table column a join side's column reads, named as the side names it; null when none. */
+    private JitColumnHandle leafColumn(ConnectorTableHandle side, String name) {
+        if (side instanceof JitJoinHandle nested) {
+            JitColumnHandle leaf = null;
+            if (name.startsWith(JitJoinHandle.PROBE)) {
+                leaf = leafColumn(nested.probe(), name.substring(JitJoinHandle.PROBE.length()));
+            } else if (name.startsWith(JitJoinHandle.BUILD)) {
+                leaf = leafColumn(nested.build(), name.substring(JitJoinHandle.BUILD.length()));
+            }
+            return leaf == null ? null : JitColumnHandle.base(name, leaf.type(), leaf.fileIndex(), leaf.kind());
+        }
+        for (JitColumnHandle c : snapshot(tables, (JitTableHandle) side).columns()) {
+            if (c.name().equals(name)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
     private void run() {
         long t0 = System.nanoTime();
-        Side probe = new Side(snapshot(tables, join.probe()));
-        Side build = new Side(snapshot(tables, join.build()));
+        List<JitColumnHandle> columns = new ArrayList<>();
+        for (ColumnHandle handle : requested) {
+            columns.add((JitColumnHandle) handle);
+        }
+        Answer answer = answer(join, columns);
+        int rows = answer.rows();
+        double[][] doubles = answer.doubles();
+        long[][] longs = answer.longs();
+        // A string column comes back packed: whole when every value of it fits, else, on the build
+        // side of a table, from the column's bytes on the host at each pair's build row.
+        Object[][] whole = new Object[requested.size()][];
+        for (int o = 0; o < requested.size(); o++) {
+            JitColumnHandle c = columns.get(o);
+            if (c.fromTable() && c.type() instanceof VarcharType && !answer.fits()[o]) {
+                String base = c.name().substring(2);
+                if (c.name().startsWith(JitJoinHandle.PROBE) || answer.rowOutput() < 0 || answer.build().snapshot == null) {
+                    throw new TrinoException(NOT_SUPPORTED, "Column " + base + " has strings longer than 8 bytes");
+                }
+                whole[o] = strings(answer.build().snapshot, answer.build().used.get(base));
+            }
+        }
+        pages = new ArrayList<>();
+        for (int start = 0; start < rows; start += PAGE_ROWS) {
+            int n = Math.min(PAGE_ROWS, rows - start);
+            Block[] blocks = new Block[requested.size()];
+            for (int o = 0; o < blocks.length; o++) {
+                blocks[o] = whole[o] != null
+                        ? wholeStrings((int[]) whole[o][0], (byte[]) whole[o][1], longs[answer.rowOutput()], start, n)
+                        : block(columns.get(o).type(), doubles[o], longs[o], start, n);
+            }
+            Page page = new Page(n, blocks);
+            memory += page.getRetainedSizeInBytes();
+            pages.add(page);
+        }
+        readNanos = System.nanoTime() - t0;
+    }
+
+    /**
+     * Runs a join on the device for the requested columns. A build that is itself a join runs first,
+     * for the columns this join reads of it; its rows go up to the device as this join's build.
+     */
+    private Answer answer(JitJoinHandle join, List<JitColumnHandle> requested) {
+        boolean nested = join.build() instanceof JitJoinHandle;
+        Side probe = tableSide(snapshot(tables, join.probe()));
+        Side build = nested ? new Side(null, n -> leafColumn(join.build(), n)) : tableSide(snapshot(tables, (JitTableHandle) join.build()));
+        List<JitPredicate> buildPredicates = nested ? List.of() : ((JitTableHandle) join.build()).predicates();
         int probeKey = probe.use(join.probeKey());
         int buildKey = build.use(join.buildKey());
         // Every column first, so that a pair's column numbers (probe, then build) are known.
@@ -122,14 +201,13 @@ final class JitJoinPageSource implements ConnectorPageSource {
                 probe.use(p.other());
             }
         }
-        for (JitPredicate p : join.build().predicates()) {
+        for (JitPredicate p : buildPredicates) {
             build.use(p.column());
             if (p.isColumnComparison()) {
                 build.use(p.other());
             }
         }
-        for (ColumnHandle handle : requested) {
-            JitColumnHandle c = (JitColumnHandle) handle;
+        for (JitColumnHandle c : requested) {
             List<String> names = new ArrayList<>();
             if (c.fromTable()) {
                 names.add(c.name());
@@ -159,8 +237,7 @@ final class JitJoinPageSource implements ConnectorPageSource {
         List<Double> flagConstants = new ArrayList<>();
         List<Long> flagBits = new ArrayList<>();
         int values = 0;
-        for (ColumnHandle handle : requested) {
-            JitColumnHandle c = (JitColumnHandle) handle;
+        for (JitColumnHandle c : requested) {
             if (c.fromTable()) {
                 outputs.add(c.type() instanceof DoubleType ? OUT_DOUBLE : OUT_LONG);
                 outputs.add(pair.applyAsInt(c.name()));
@@ -196,11 +273,10 @@ final class JitJoinPageSource implements ConnectorPageSource {
             }
         }
 
-        // A build-side string column also brings each pair's build row, for values longer than 8 bytes.
+        // A string column of a build table also brings each pair's build row, for values longer than 8 bytes.
         int rowOutput = -1;
-        for (ColumnHandle handle : requested) {
-            JitColumnHandle c = (JitColumnHandle) handle;
-            if (c.fromTable() && c.type() instanceof VarcharType && c.name().startsWith(JitJoinHandle.BUILD) && rowOutput < 0) {
+        for (JitColumnHandle c : requested) {
+            if (!nested && c.fromTable() && c.type() instanceof VarcharType && c.name().startsWith(JitJoinHandle.BUILD) && rowOutput < 0) {
                 rowOutput = outputs.size() / 3;
                 outputs.add(OUT_ROW);
                 outputs.add(0);
@@ -211,8 +287,32 @@ final class JitJoinPageSource implements ConnectorPageSource {
         Map<String, Object> request = new HashMap<>();
         request.put("op", "join");
         putSide(request, "probe", probe, probeKey, join.probe().predicates());
-        putSide(request, "build", build, buildKey, join.build().predicates());
-        request.put("chars", Math.max(probe.snapshot.rows(), build.snapshot.rows()) * 2 + (1 << 20));
+        long buildRows;
+        if (nested) {
+            // The build join's rows, for the columns this join reads of it, in the order it uses them.
+            List<JitColumnHandle> inner = new ArrayList<>();
+            for (String name : build.index.keySet()) {
+                inner.add(build.used.get(name));
+            }
+            Answer built = answer((JitJoinHandle) join.build(), inner);
+            List<Object> arrays = new ArrayList<>();
+            for (int c = 0; c < inner.size(); c++) {
+                if (inner.get(c).kind() == Handles.PACKED_STRING && !built.fits()[c]) {
+                    throw new TrinoException(NOT_SUPPORTED, "Column " + inner.get(c).name() + " has strings longer than 8 bytes");
+                }
+                arrays.add(inner.get(c).kind() == Handles.DOUBLE ? (Object) built.doubles()[c] : built.longs()[c]);
+            }
+            putSide(request, "build", build, buildKey, List.of());
+            request.put("buildTable", "join " + join.build());
+            request.put("buildArrays", arrays);
+            buildRows = built.rows();
+            request.put("buildRows", buildRows);
+            request.remove("buildFiles");
+        } else {
+            putSide(request, "build", build, buildKey, buildPredicates);
+            buildRows = build.snapshot.rows();
+        }
+        request.put("chars", Math.max(probe.snapshot.rows(), buildRows) * 2 + (1 << 20));
         request.put("outputs", ints(outputs));
         request.put("factors", ints(factorCols));
         request.put("a", a.stream().mapToDouble(Double::doubleValue).toArray());
@@ -221,39 +321,8 @@ final class JitJoinPageSource implements ConnectorPageSource {
         request.put("flagConstants", flagConstants.stream().mapToDouble(Double::doubleValue).toArray());
         request.put("flagBits", flagBits.stream().mapToLong(Long::longValue).toArray());
         Map<String, Object> reply = EngineBridge.engine().apply(request);
-        int rows = (Integer) reply.get("rows");
-        double[][] doubles = (double[][]) reply.get("doubles");
-        long[][] longs = (long[][]) reply.get("longs");
-        boolean[] fits = (boolean[]) reply.get("fits");
-
-        // A string column comes back packed: whole when every value of it fits, else, on the build
-        // side, from the column's bytes on the host at each pair's build row.
-        Object[][] whole = new Object[requested.size()][];
-        for (int o = 0; o < requested.size(); o++) {
-            JitColumnHandle c = (JitColumnHandle) requested.get(o);
-            if (c.fromTable() && c.type() instanceof VarcharType && !fits[o]) {
-                String base = c.name().substring(2);
-                if (c.name().startsWith(JitJoinHandle.PROBE) || rowOutput < 0) {
-                    throw new TrinoException(NOT_SUPPORTED, "Probe column " + base + " has strings longer than 8 bytes");
-                }
-                whole[o] = strings(build.snapshot, build.byName.get(base));
-            }
-        }
-        pages = new ArrayList<>();
-        for (int start = 0; start < rows; start += PAGE_ROWS) {
-            int n = Math.min(PAGE_ROWS, rows - start);
-            Block[] blocks = new Block[requested.size()];
-            for (int o = 0; o < blocks.length; o++) {
-                JitColumnHandle c = (JitColumnHandle) requested.get(o);
-                blocks[o] = whole[o] != null
-                        ? wholeStrings((int[]) whole[o][0], (byte[]) whole[o][1], longs[rowOutput], start, n)
-                        : block(c.type(), doubles[o], longs[o], start, n);
-            }
-            Page page = new Page(n, blocks);
-            memory += page.getRetainedSizeInBytes();
-            pages.add(page);
-        }
-        readNanos = System.nanoTime() - t0;
+        return new Answer((Integer) reply.get("rows"), (double[][]) reply.get("doubles"), (long[][]) reply.get("longs"),
+                (boolean[]) reply.get("fits"), rowOutput, build);
     }
 
     /** A build-side string column on the host, read once per snapshot. */
@@ -318,9 +387,11 @@ final class JitJoinPageSource implements ConnectorPageSource {
     }
 
     private static void putSide(Map<String, Object> request, String prefix, Side side, int key, List<JitPredicate> predicates) {
-        request.put(prefix + "Table", side.snapshot.metadataLocation());
-        request.put(prefix + "Files", side.snapshot.files());
-        request.put(prefix + "Rows", side.snapshot.rows());
+        if (side.snapshot != null) {
+            request.put(prefix + "Table", side.snapshot.metadataLocation());
+            request.put(prefix + "Files", side.snapshot.files());
+            request.put(prefix + "Rows", side.snapshot.rows());
+        }
         request.put(prefix + "Columns", side.columns);
         request.put(prefix + "Key", key);
         int[] bounds = new int[3 * predicates.size()];

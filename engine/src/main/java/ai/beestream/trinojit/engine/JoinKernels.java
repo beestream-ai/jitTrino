@@ -45,7 +45,15 @@ final class JoinKernels {
     static final int J_OUTPUTS = 9;
     static final int J_OUT_CAP = 10;
     static final int J_PROBE_COLUMNS = 11;
-    static final int J_SIZE = 12;
+    /** 1 when the build comes from the host with each query: its keys are ordered per query. */
+    static final int J_BUILD_EACH = 12;
+    static final int J_SIZE = 13;
+
+    /** Whether the build's keys are ordered in this execution: at the load, or per query for a build from the host. */
+    static boolean buildsNow(IntArray jp) {
+        int mode = jp.get(J_MODE);
+        return mode == LOAD || (mode == QUERY && jp.get(J_BUILD_EACH) == 1);
+    }
 
     /** Column {@code c} of a side at row {@code i}, an int or a long, as a long. */
     static long key(int c, int i, int cap, IntArray kind, IntArray slot, IntArray ints, LongArray longs) {
@@ -62,7 +70,7 @@ final class JoinKernels {
     /** On the load: the build's keys, as longs. */
     static void buildKeys(KernelContext context, IntArray jp, IntArray bKind, IntArray bSlot, IntArray bInts, LongArray bLongs, LongArray bKey) {
         int i = context.globalIdx;
-        if (jp.get(J_MODE) == LOAD && i < jp.get(J_BUILD_ROWS)) {
+        if (buildsNow(jp) && i < jp.get(J_BUILD_ROWS)) {
             bKey.set(i, key(jp.get(J_BUILD_KEY), i, jp.get(J_BUILD_CAP), bKind, bSlot, bInts, bLongs));
         }
     }
@@ -70,7 +78,7 @@ final class JoinKernels {
     /** On the load, after cuDF ordered them: the build's keys in order, and whether two are equal. */
     static void gatherKeys(KernelContext context, IntArray jp, LongArray bKey, IntArray order, LongArray sorted, IntArray dup) {
         int j = context.globalIdx;
-        if (jp.get(J_MODE) == LOAD && j < jp.get(J_BUILD_ROWS)) {
+        if (buildsNow(jp) && j < jp.get(J_BUILD_ROWS)) {
             long k = bKey.get(order.get(j));
             sorted.set(j, k);
             if (j > 0 && bKey.get(order.get(j - 1)) == k) {

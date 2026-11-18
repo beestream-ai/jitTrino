@@ -147,6 +147,59 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
 
     private static final java.util.regex.Pattern KEPT = java.util.regex.Pattern.compile("kept (\\d+) rows but capacity is");
 
+    /** Joins kept on the device besides the current one, least recently used first: a query of two joins keeps both. */
+    private record ParkedJoin(JoinTable table, List<List<Integer>> probe, List<List<Integer>> build) {}
+
+    private static final Map<String, ParkedJoin> PARKED = new java.util.LinkedHashMap<>(4, 0.75f, true);
+
+    /** Joins resident at once, the current one included. */
+    private static final int MAX_JOINS = 3;
+
+    /** Makes the join of this key current: parks the current one, and takes this one from the parked when there. */
+    private static void select(String key) {
+        if (key.equals(joinKey)) {
+            return;
+        }
+        if (joinTable != null) {
+            PARKED.put(joinKey, new ParkedJoin(joinTable, joinProbeColumns, joinBuildColumns));
+            joinTable = null;
+            joinKey = null;
+            joinProbeColumns = List.of();
+            joinBuildColumns = List.of();
+        }
+        ParkedJoin parked = PARKED.remove(key);
+        if (parked != null) {
+            joinTable = parked.table();
+            joinKey = key;
+            joinProbeColumns = parked.probe();
+            joinBuildColumns = parked.build();
+        }
+        java.util.Iterator<Map.Entry<String, ParkedJoin>> eldest = PARKED.entrySet().iterator();
+        while (PARKED.size() > MAX_JOINS - 1 && eldest.hasNext()) {
+            JoinTable table = eldest.next().getValue().table();
+            eldest.remove();
+            try {
+                table.close();
+            } catch (RuntimeException ignored) {
+                // Gone either way.
+            }
+        }
+    }
+
+    /** Frees every parked join: the device's memory, perhaps, for the current one. */
+    private static boolean dropParked() {
+        boolean any = !PARKED.isEmpty();
+        for (ParkedJoin parked : PARKED.values()) {
+            try {
+                parked.table().close();
+            } catch (RuntimeException ignored) {
+                // Gone either way.
+            }
+        }
+        PARKED.clear();
+        return any;
+    }
+
     private static void dropJoin() {
         JoinTable table = joinTable;
         joinTable = null;
@@ -201,12 +254,32 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
         int probeKey = (Integer) request.get("probeKey");
         int buildKey = (Integer) request.get("buildKey");
         long probeRows = (Long) request.get("probeRows");
+        // A build of arrays (another join's rows) holds exactly the request's columns, at a capacity
+        // that grows to the largest build seen.
+        List<Object> buildArrays = (List<Object>) request.get("buildArrays");
         String key = probeTable + "|" + buildTable + "|" + probeColumns.get(probeKey)[0] + "|" + buildColumns.get(buildKey)[0];
+        if (buildArrays != null) {
+            StringBuilder kinds = new StringBuilder();
+            for (int[] column : buildColumns) {
+                kinds.append(column[1]);
+            }
+            key = probeTable + "|arrays:" + kinds + "|" + probeColumns.get(probeKey)[0] + "|" + buildKey;
+        }
+        select(key);
         boolean same = key.equals(joinKey);
         int[] probeMap = new int[probeColumns.size()];
         int[] buildMap = new int[buildColumns.size()];
         List<List<Integer>> probeWanted = union(same ? joinProbeColumns : List.of(), probeColumns, probeMap);
-        List<List<Integer>> buildWanted = union(same ? joinBuildColumns : List.of(), buildColumns, buildMap);
+        List<List<Integer>> buildWanted = union(same && buildArrays == null ? joinBuildColumns : List.of(), buildColumns, buildMap);
+        if (buildArrays != null) {
+            // Columns of arrays are positional: no union, no merging of equal-looking columns.
+            buildWanted = new ArrayList<>();
+            for (int c = 0; c < buildColumns.size(); c++) {
+                buildWanted.add(List.of(c, buildColumns.get(c)[1]));
+                buildMap[c] = c;
+            }
+        }
+        int hostRows = buildArrays == null ? 0 : ((Long) request.get("buildRows")).intValue();
         int nRequest = probeColumns.size();
         int nResident = probeWanted.size();
         java.util.function.IntUnaryOperator pair = c -> c < 0 ? c : c < nRequest ? probeMap[c] : nResident + buildMap[c - nRequest];
@@ -233,14 +306,19 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
         for (int attempt = 0; ; attempt++) {
             try {
                 if (joinTable == null || !key.equals(joinKey) || probeWanted.size() != joinProbeColumns.size()
-                        || buildWanted.size() != joinBuildColumns.size() || joinTable.outCap() < Math.min(outCap, probeRows)) {
+                        || buildWanted.size() != joinBuildColumns.size() || joinTable.outCap() < Math.min(outCap, probeRows)
+                        || (buildArrays != null && joinTable.buildCapacity() < hostRows)) {
                     dropJoin();
+                    long buildCapacity = buildArrays == null ? (Long) request.get("buildRows") : Math.max(1, hostRows + hostRows / 4);
                     joinTable = new JoinTable((List<String>) request.get("probeFiles"), probeRows, spec(probeWanted), probeMap[probeKey],
-                            (List<String>) request.get("buildFiles"), (Long) request.get("buildRows"), spec(buildWanted), buildMap[buildKey],
-                            size, outCap);
+                            buildArrays == null ? (List<String>) request.get("buildFiles") : null, buildCapacity, spec(buildWanted),
+                            buildMap[buildKey], size, outCap);
                     joinKey = key;
                     joinProbeColumns = probeWanted;
                     joinBuildColumns = buildWanted;
+                }
+                if (buildArrays != null) {
+                    joinTable.setBuild(buildArrays, hostRows);
                 }
                 JoinTable.Result result = joinTable.join(probePredicates, (double[]) request.get("probeConstants"),
                         remapBits((int[]) request.get("probePredicates"), (long[]) request.get("probeBits"), probeMap),
@@ -280,6 +358,8 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                 } else if (kept > outCap) {
                     outCap = (int) Math.min(probeRows, kept + kept / 4);
                     OUT_CAP.put(key, outCap);
+                } else if (dropParked()) {
+                    // Device memory, perhaps: free the other joins and try once more.
                 } else if (resident != null) {
                     // Device memory, perhaps: free the aggregation's table and try once more.
                     drop();

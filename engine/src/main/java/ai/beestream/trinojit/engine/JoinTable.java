@@ -59,8 +59,12 @@ public final class JoinTable implements AutoCloseable {
         final StringBuilder path = new StringBuilder(1 << 16);
         final long[] rowsHolder = new long[1];
 
+        /** Columns the host gives with each query (a build from another join) rather than read from files. */
+        final boolean fromHost;
+
         Side(List<String> files, long rows, List<DeviceTable.Column> columns) {
-            this.files = List.copyOf(files);
+            this.fromHost = files == null;
+            this.files = files == null ? List.of() : List.copyOf(files);
             this.rows = rows;
             this.cap = (int) ((rows + Kernels.GROUP - 1) / Kernels.GROUP * Kernels.GROUP);
             kind = new IntArray(Math.max(1, columns.size()));
@@ -118,6 +122,9 @@ public final class JoinTable implements AutoCloseable {
 
         void addTasks(TaskGraph graph, String name, KernelContext context, IntArray offsets, ByteArray chars, int charsStride,
                 GridScheduler grids) {
+            if (fromHost) {
+                return;
+            }
             if (numericFiles.length > 0) {
                 graph.libraryTask(name + "Read", Cudf::readParquetColumns, path, 0, 0, numericFiles, types, rowsHolder, cap, ints, longs, doubles,
                         valid, false);
@@ -168,6 +175,8 @@ public final class JoinTable implements AutoCloseable {
     private final LongArray outL;
     private final TornadoExecutionPlan plan;
     private boolean loaded;
+    private boolean duplicate;
+    private int buildRows;
 
     /**
      * @param probeKey the probe's key column, an index into {@code probeColumns}, held as an int or long
@@ -208,13 +217,22 @@ public final class JoinTable implements AutoCloseable {
         jp.set(JoinKernels.J_BUILD_KEY, buildKey);
         jp.set(JoinKernels.J_OUT_CAP, this.outCap);
         jp.set(JoinKernels.J_PROBE_COLUMNS, probeColumns.size());
+        jp.set(JoinKernels.J_BUILD_EACH, build.fromHost ? 1 : 0);
+        this.buildRows = (int) buildRows;
 
         TaskGraph graph = new TaskGraph("join")
                 .transferToDevice(DataTransferMode.EVERY_EXECUTION, jp, probe.params, build.params, pPred, pConst, pBits, bPred, bConst, bBits,
-                        outSpec, factorCol, factorA, factorB, fPred, fConst, fBits)
+                        outSpec, factorCol, factorA, factorB, fPred, fConst, fBits, dup);
+        if (build.fromHost) {
+            graph.transferToDevice(DataTransferMode.EVERY_EXECUTION, build.ints, build.longs, build.doubles);
+        }
+        graph
                 .transferToDevice(DataTransferMode.FIRST_EXECUTION, probe.lengths, build.lengths, probe.kind, probe.slot, probe.ints, probe.longs, probe.doubles, probe.valid,
-                        probe.tooLong, build.kind, build.slot, build.ints, build.longs, build.doubles, build.valid, build.tooLong, offsets, chars,
-                        bKey, order, sorted, mask, match, sel, count, dup, outD, outL);
+                        probe.tooLong, build.kind, build.slot, build.valid, build.tooLong, offsets, chars,
+                        bKey, order, sorted, mask, match, sel, count, outD, outL);
+        if (!build.fromHost) {
+            graph.transferToDevice(DataTransferMode.FIRST_EXECUTION, build.ints, build.longs, build.doubles);
+        }
         probe.addTasks(graph, "probe", context, offsets, chars, charsStride, grids);
         build.addTasks(graph, "build", context, offsets, chars, charsStride, grids);
         graph.task("keys", JoinKernels::buildKeys, context, jp, build.kind, build.slot, build.ints, build.longs, bKey)
@@ -260,7 +278,9 @@ public final class JoinTable implements AutoCloseable {
         jp.set(JoinKernels.J_PROBE_PREDS, 0);
         jp.set(JoinKernels.J_BUILD_PREDS, 0);
         jp.set(JoinKernels.J_OUTPUTS, 0);
-        sortSize[0] = (int) build.rows;
+        sortSize[0] = build.fromHost ? 0 : (int) build.rows;
+        jp.set(JoinKernels.J_BUILD_ROWS, build.fromHost ? 0 : (int) build.rows);
+        dup.set(0, 0);
         try {
             plan.execute();
         } finally {
@@ -268,6 +288,7 @@ public final class JoinTable implements AutoCloseable {
             build.loading(false);
             sortSize[0] = 0;
         }
+        duplicate = dup.get(0) != 0;
         loaded = true;
     }
 
@@ -276,7 +297,42 @@ public final class JoinTable implements AutoCloseable {
         if (!loaded) {
             load();
         }
-        return dup.get(0) != 0;
+        return duplicate;
+    }
+
+    /**
+     * The build's rows for the next query, from the host: per column, a long[] (ints, longs and
+     * packed strings) or a double[], at most the capacity the table was made with.
+     */
+    public synchronized void setBuild(List<Object> columns, int rows) {
+        if (!build.fromHost || rows > build.cap) {
+            throw new IllegalArgumentException("A build from the host of " + rows + " rows, beyond " + build.cap);
+        }
+        for (int c = 0; c < columns.size(); c++) {
+            int kind = build.kind.get(c);
+            int base = build.slot.get(c) * build.cap;
+            if (kind == Kernels.DOUBLE) {
+                double[] values = (double[]) columns.get(c);
+                for (int i = 0; i < rows; i++) {
+                    build.doubles.set(base + i, values[i]);
+                }
+            } else if (kind == Kernels.INT) {
+                long[] values = (long[]) columns.get(c);
+                for (int i = 0; i < rows; i++) {
+                    build.ints.set(base + i, (int) values[i]);
+                }
+            } else {
+                long[] values = (long[]) columns.get(c);
+                for (int i = 0; i < rows; i++) {
+                    build.longs.set(base + i, values[i]);
+                }
+            }
+        }
+        buildRows = rows;
+    }
+
+    public synchronized int buildCapacity() {
+        return build.cap;
     }
 
     /** Whether a packed-string column of a side has every value in 8 bytes with no zero byte. */
@@ -308,9 +364,14 @@ public final class JoinTable implements AutoCloseable {
         if (!loaded) {
             load();
         }
-        if (dup.get(0) != 0) {
+        if (duplicate) {
             throw new UnsupportedOperationException("The build table has duplicate keys");
         }
+        if (build.fromHost) {
+            jp.set(JoinKernels.J_BUILD_ROWS, buildRows);
+            sortSize[0] = buildRows;
+        }
+        dup.set(0, 0);
         set(pPred, pConst, pBits, probePredicates, probeConstants, probeBits);
         set(bPred, bConst, bBits, buildPredicates, buildConstants, buildBits);
         set(fPred, fConst, fBits, flagBounds, flagConstants, flagBits);
@@ -326,7 +387,15 @@ public final class JoinTable implements AutoCloseable {
         jp.set(JoinKernels.J_PROBE_PREDS, probeConstants.length);
         jp.set(JoinKernels.J_BUILD_PREDS, buildConstants.length);
         jp.set(JoinKernels.J_OUTPUTS, nOut);
-        TornadoExecutionResult result = plan.execute();
+        TornadoExecutionResult result;
+        try {
+            result = plan.execute();
+        } finally {
+            sortSize[0] = 0;
+        }
+        if (build.fromHost && dup.get(0) != 0) {
+            throw new UnsupportedOperationException("The build from the host has duplicate keys");
+        }
         int n = count.get(0);
         double[][] doubles = new double[nOut][];
         long[][] longs = new long[nOut][];

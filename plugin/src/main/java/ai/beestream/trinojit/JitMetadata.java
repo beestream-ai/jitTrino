@@ -236,7 +236,17 @@ final class JitMetadata implements InvocationHandler {
                 return new ConnectorTableProperties();
             }
             case "getTableStatistics" -> {
-                return io.trino.spi.statistics.TableStatistics.empty();
+                double rows = estimatedRows((ConnectorSession) args[0], (JitJoinHandle) args[1]);
+                return Double.isNaN(rows)
+                        ? io.trino.spi.statistics.TableStatistics.empty()
+                        : io.trino.spi.statistics.TableStatistics.builder().setRowCount(io.trino.spi.statistics.Estimate.of(rows)).build();
+            }
+            case "getColumnHandles" -> {
+                Map<String, ColumnHandle> columns = new LinkedHashMap<>();
+                for (JitColumnHandle column : joinColumns((ConnectorSession) args[0], (JitJoinHandle) args[1], "")) {
+                    columns.put(column.name(), column);
+                }
+                return columns;
             }
             default -> {
             }
@@ -810,6 +820,9 @@ final class JitMetadata implements InvocationHandler {
     /** Join output rows above which the join stays with Trino: its outputs come back to the host. */
     static final long MAX_JOIN_ROWS = 8_000_000;
 
+    /** Rows of a join's larger side above which, without Trino's estimate of the join, it stays with Trino. */
+    static final long MAX_JOIN_BOUND = 64_000_000;
+
     /** Snapshot and key column to whether its values are unique: decided once, on the device. */
     private static final Map<String, Boolean> UNIQUE = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -830,9 +843,17 @@ final class JitMetadata implements InvocationHandler {
         }
         ColumnHandle leftKey = leftAssignments.containsKey(x.getName()) ? leftAssignments.get(x.getName()) : leftAssignments.get(y.getName());
         ColumnHandle rightKey = rightAssignments.containsKey(y.getName()) ? rightAssignments.get(y.getName()) : rightAssignments.get(x.getName());
+        // Trino's estimate of the join's rows; without one, the larger side's: a join whose build keys
+        // are unique has at most as many rows as its probe side.
         Optional<Double> rows = statistics.getJoinStatistics().map(io.trino.spi.connector.BasicRelationStatistics::getRowCount);
-        if (leftKey == null || rightKey == null || rows.isEmpty() || rows.get() > MAX_JOIN_ROWS) {
+        Optional<Double> bound = statistics.getLeftStatistics().flatMap(l -> statistics.getRightStatistics()
+                .map(r -> Math.max(l.getRowCount(), r.getRowCount())));
+        boolean small = rows.isPresent() ? rows.get() <= MAX_JOIN_ROWS : bound.isPresent() && bound.get() <= MAX_JOIN_BOUND;
+        if (leftKey == null || rightKey == null || !small) {
             return Optional.empty();
+        }
+        if (left instanceof JitJoinHandle || right instanceof JitJoinHandle) {
+            return nestedJoin(session, left, right, leftKey, rightKey, leftAssignments, rightAssignments);
         }
         JitTableHandle l = joinSide(left);
         JitTableHandle r = joinSide(right);
@@ -881,6 +902,129 @@ final class JitMetadata implements InvocationHandler {
         Map<ColumnHandle, ColumnHandle> rightColumns = renamed(session, r.base(), rs, leftBuilds ? JitJoinHandle.PROBE : JitJoinHandle.BUILD);
         JitJoinHandle join = leftBuilds ? new JitJoinHandle(r, l, rk.name(), lk.name()) : new JitJoinHandle(l, r, lk.name(), rk.name());
         return Optional.of(new io.trino.spi.connector.JoinApplicationResult<>(join, leftColumns, rightColumns, false));
+    }
+
+    /**
+     * A table joined with a join this connector answers: the join builds, when its key is unique
+     * among its rows, and the table probes. The join's columns become this join's build columns.
+     */
+    private Optional<io.trino.spi.connector.JoinApplicationResult<ConnectorTableHandle>> nestedJoin(
+            ConnectorSession session, ConnectorTableHandle left, ConnectorTableHandle right, ColumnHandle leftKey, ColumnHandle rightKey,
+            Map<String, ColumnHandle> leftAssignments, Map<String, ColumnHandle> rightAssignments) {
+        boolean leftNested = left instanceof JitJoinHandle;
+        if (leftNested == (right instanceof JitJoinHandle)) {
+            return Optional.empty();
+        }
+        JitJoinHandle nested = (JitJoinHandle) (leftNested ? left : right);
+        JitTableHandle table = joinSide(leftNested ? right : left);
+        IcebergTables.Snapshot snapshot = table == null ? null : snapshot(table.base());
+        if (snapshot == null || snapshot.deletes()) {
+            return Optional.empty();
+        }
+        JitColumnHandle tableKey = joinColumn(leftNested ? rightKey : leftKey, snapshot);
+        if (tableKey == null || (tableKey.kind() != Handles.INT && tableKey.kind() != Handles.LONG)) {
+            return Optional.empty();
+        }
+        if (!((leftNested ? leftKey : rightKey) instanceof JitColumnHandle nestedKey) || !nestedKey.fromTable()
+                || (nestedKey.kind() != Handles.INT && nestedKey.kind() != Handles.LONG) || !uniqueInJoin(nested, nestedKey.name())) {
+            return Optional.empty();
+        }
+        for (ColumnHandle h : (leftNested ? rightAssignments : leftAssignments).values()) {
+            JitColumnHandle column = joinColumn(h, snapshot);
+            if (column == null || (column.kind() == Handles.PACKED_STRING && !fitsInKey(snapshot, column))) {
+                return Optional.empty();
+            }
+        }
+        // The nested join's columns come back to the host and up again as the build: strings packed.
+        for (ColumnHandle h : (leftNested ? leftAssignments : rightAssignments).values()) {
+            if (!(h instanceof JitColumnHandle column) || !column.fromTable() || column.kind() < 0) {
+                return Optional.empty();
+            }
+            if (column.kind() == Handles.PACKED_STRING) {
+                Object[] leaf = leaf(nested, column.name());
+                if (leaf == null || !fitsInKey((IcebergTables.Snapshot) leaf[0], (JitColumnHandle) leaf[1])) {
+                    return Optional.empty();
+                }
+            }
+        }
+        Map<ColumnHandle, ColumnHandle> tableColumns = renamed(session, table.base(), snapshot, JitJoinHandle.PROBE);
+        Map<ColumnHandle, ColumnHandle> nestedColumns = new HashMap<>();
+        for (JitColumnHandle column : joinColumns(session, nested, "")) {
+            nestedColumns.put(column, JitColumnHandle.base(JitJoinHandle.BUILD + column.name(), column.type(), column.fileIndex(), column.kind()));
+        }
+        JitJoinHandle join = new JitJoinHandle(table, nested, tableKey.name(), nestedKey.name());
+        return Optional.of(new io.trino.spi.connector.JoinApplicationResult<>(join, leftNested ? nestedColumns : tableColumns,
+                leftNested ? tableColumns : nestedColumns, false));
+    }
+
+    /** Whether a column of a join is unique among its rows: a column of its probe table unique there. */
+    private boolean uniqueInJoin(JitJoinHandle join, String name) {
+        if (!name.startsWith(JitJoinHandle.PROBE)) {
+            return false;
+        }
+        Object[] leaf = leaf(join.probe(), name.substring(JitJoinHandle.PROBE.length()));
+        return leaf != null && unique((IcebergTables.Snapshot) leaf[0], (JitColumnHandle) leaf[1]);
+    }
+
+    /** The table and column a join side's column reads: {snapshot, column}, or null. */
+    private Object[] leaf(ConnectorTableHandle side, String name) {
+        if (side instanceof JitJoinHandle join) {
+            if (name.startsWith(JitJoinHandle.PROBE)) {
+                return leaf(join.probe(), name.substring(JitJoinHandle.PROBE.length()));
+            }
+            if (name.startsWith(JitJoinHandle.BUILD)) {
+                return leaf(join.build(), name.substring(JitJoinHandle.BUILD.length()));
+            }
+            return null;
+        }
+        IcebergTables.Snapshot snapshot = side instanceof JitTableHandle t ? snapshot(t.base()) : null;
+        if (snapshot == null) {
+            return null;
+        }
+        for (JitColumnHandle column : snapshot.columns()) {
+            if (column.name().equals(name) && column.kind() >= 0) {
+                return new Object[] {snapshot, column};
+            }
+        }
+        return null;
+    }
+
+    /** A join side's columns as the join names them, each prefixed: all of each table's columns. */
+    private List<JitColumnHandle> joinColumns(ConnectorSession session, ConnectorTableHandle side, String prefix) {
+        List<JitColumnHandle> out = new ArrayList<>();
+        if (side instanceof JitJoinHandle join) {
+            out.addAll(joinColumns(session, join.probe(), prefix + JitJoinHandle.PROBE));
+            out.addAll(joinColumns(session, join.build(), prefix + JitJoinHandle.BUILD));
+            return out;
+        }
+        JitTableHandle table = (JitTableHandle) side;
+        for (ColumnHandle h : renamed(session, table.base(), snapshot(table.base()), prefix).values()) {
+            out.add((JitColumnHandle) h);
+        }
+        return out;
+    }
+
+    /** Rows of a join side that pass its predicates, as estimated; and of a join, its probe's scaled by its build's share. */
+    private double estimatedRows(ConnectorSession session, ConnectorTableHandle side) {
+        if (side instanceof JitJoinHandle join) {
+            double buildRows = estimatedRows(session, join.build());
+            double buildAll = allRows(session, join.build());
+            double share = buildAll > 0 ? Math.min(1, buildRows / buildAll) : 1;
+            return estimatedRows(session, join.probe()) * share;
+        }
+        JitTableHandle table = (JitTableHandle) side;
+        io.trino.spi.statistics.TableStatistics stats = table.predicates().isEmpty()
+                ? delegate.getTableStatistics(session, table.base())
+                : filteredStatistics(session, table);
+        return stats.getRowCount().isUnknown() ? Double.NaN : stats.getRowCount().getValue();
+    }
+
+    private double allRows(ConnectorSession session, ConnectorTableHandle side) {
+        if (side instanceof JitJoinHandle join) {
+            return allRows(session, join.probe());
+        }
+        io.trino.spi.statistics.TableStatistics stats = delegate.getTableStatistics(session, ((JitTableHandle) side).base());
+        return stats.getRowCount().isUnknown() ? Double.NaN : stats.getRowCount().getValue();
     }
 
     /** A join side: a table the device reads whole, with this connector's predicates at most; else null. */
