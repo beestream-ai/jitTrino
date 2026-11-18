@@ -358,7 +358,12 @@ public final class EngineService implements Function<Map<String, Object>, Map<St
                             remap((int[]) request.get("keys"), map, 1),
                             remap((int[]) request.get("factors"), map, 1),
                             (double[]) request.get("a"),
-                            (double[]) request.get("b"));
+                            (double[]) request.get("b"),
+                            request.containsKey("ops")
+                                    ? (int[]) request.get("ops")
+                                    : new int[((int[]) request.get("factors")).length / Kernels.FACTORS],
+                            (long[]) request.get("keyLow"),
+                            (long[]) request.get("keyHigh"));
     }
 
     private static final java.util.regex.Pattern CHARS_NEEDED = java.util.regex.Pattern.compile("decodes to (\\d+) bytes, beyond");

@@ -76,15 +76,28 @@ public final class DeviceTable implements AutoCloseable {
     private final LongArray predBits = new LongArray(MAX_PREDICATES);
     private final IntArray keyCol = new IntArray(MAX_KEYS);
     private final IntArray keyString = new IntArray(MAX_KEYS);
-    private final IntArray keyMult = new IntArray(MAX_KEYS);
+    // Per dense key: its multiplier, its range's low and its size (a numeric key's span).
+    private final LongArray keyInfo = new LongArray(3 * MAX_KEYS);
     private final IntArray factorCol = new IntArray((MAX_VALUES + 1) * Kernels.FACTORS);
     private final DoubleArray factorA = new DoubleArray((MAX_VALUES + 1) * Kernels.FACTORS);
     private final DoubleArray factorB = new DoubleArray((MAX_VALUES + 1) * Kernels.FACTORS);
     private final LongArray dict;
     private final IntArray dictSize;
     private final LongArray longData;
-    private final DoubleArray slots = new DoubleArray(Kernels.SLOTS);
+    // The dense path's slots, then a flag: a row's numeric key fell outside its range.
+    private final DoubleArray slots = new DoubleArray(Kernels.SLOTS + 1);
     private final IntArray groups = new IntArray(1);
+    // Per value: its aggregation, Kernels.OP_*; and the hashed path's min and max group-bys.
+    private final IntArray valueOp = new IntArray(MAX_VALUES + 1);
+    private final int[] groupSizeMin = new int[3];
+    private final int[] groupSizeMax = new int[3];
+    private final IntArray groupsMin = new IntArray(1);
+    private final IntArray groupsMax = new IntArray(1);
+    private final LongArray groupKeysMin = new LongArray(MAX_KEYS * MAX_GROUPS);
+    private final DoubleArray groupResultsMin = new DoubleArray((MAX_VALUES + 1) * MAX_GROUPS);
+    private final LongArray groupKeysMax = new LongArray(MAX_KEYS * MAX_GROUPS);
+    private final DoubleArray groupResultsMax = new DoubleArray((MAX_VALUES + 1) * MAX_GROUPS);
+    private int[] ops = new int[0];
     // Per string column: 1 once the load finds a value longer than 8 bytes, which cannot be a key.
     private final IntArray tooLong;
     private boolean[] fits = new boolean[0];
@@ -168,19 +181,26 @@ public final class DeviceTable implements AutoCloseable {
         ByteArray lengths = new ByteArray(Math.max(1, (long) longSlots * cap));
         this.dict = new LongArray(Math.max(1, strings * Kernels.DICT));
         this.dictSize = new IntArray(Math.max(1, strings));
-        DoubleArray partials = new DoubleArray(Kernels.DENSE_BLOCKS * Kernels.SLOTS);
+        DoubleArray partials = new DoubleArray(Kernels.DENSE_BLOCKS * Kernels.SLOTS + 1);
         LongArray keys = new LongArray(MAX_KEYS * chunk);
         DoubleArray values = new DoubleArray((MAX_VALUES + 1) * chunk);
         LongArray outKeys = new LongArray(MAX_KEYS * chunk);
         DoubleArray outResults = new DoubleArray((MAX_VALUES + 1) * chunk);
+        // The min and max group-bys write their own groups; they run only for a query that has one.
+        LongArray outKeysMin = new LongArray(MAX_KEYS * chunk);
+        DoubleArray outResultsMin = new DoubleArray((MAX_VALUES + 1) * chunk);
+        LongArray outKeysMax = new LongArray(MAX_KEYS * chunk);
+        DoubleArray outResultsMax = new DoubleArray((MAX_VALUES + 1) * chunk);
         KernelContext context = new KernelContext();
 
         TaskGraph graph =
                 new TaskGraph("table")
-                        .transferToDevice(DataTransferMode.EVERY_EXECUTION, params, pred, predConst, predBits, keyCol, keyString, keyMult, factorCol,
+                        .transferToDevice(DataTransferMode.EVERY_EXECUTION, valueOp, params, pred, predConst, predBits, keyCol, keyString, keyInfo, factorCol,
                                 factorA, factorB, dict, dictSize)
                         .transferToDevice(DataTransferMode.FIRST_EXECUTION, lengths, colKind, colSlot, intData, longData, doubleData, offsets, chars,
-                                valid, codes, partials, keys, values, outKeys, outResults, groups, groupKeys, groupResults, slots, tooLong);
+                                valid, codes, partials, keys, values, outKeys, outResults, groups, groupKeys, groupResults, slots, tooLong,
+                                outKeysMin, outResultsMin, outKeysMax, outResultsMax, groupsMin, groupsMax, groupKeysMin, groupResultsMin,
+                                groupKeysMax, groupResultsMax);
         // A table of string columns only (a group-key check) has no numeric read: cuDF refuses an empty one.
         if (!numeric.isEmpty()) {
             graph.libraryTask("read", Cudf::readParquetColumns, path, 0, 0, numeric.stream().mapToInt(Integer::intValue).toArray(),
@@ -197,15 +217,24 @@ public final class DeviceTable implements AutoCloseable {
             graph.task("encode", Kernels::encode, context, params, longData, dict, dictSize, codes);
             rowTasks.add("encode");
         }
-        graph.task("dense", Kernels::dense, context, params, colKind, colSlot, lengths, pred, predConst, predBits, keyString, keyMult, factorCol, factorA,
-                        factorB, intData, longData, doubleData, codes, partials)
-                .task("reduce", Kernels::reduceSlots, context, params, partials, slots)
+        graph.task("dense", Kernels::dense, context, params, colKind, colSlot, lengths, pred, predConst, predBits, keyString, keyInfo, factorCol, factorA,
+                        factorB, intData, longData, doubleData, codes, partials, valueOp)
+                .task("reduce", Kernels::reduceSlots, context, params, partials, slots, valueOp)
                 .task("evaluate", Kernels::evaluate, context, params, colKind, colSlot, lengths, pred, predConst, predBits, keyCol, factorCol, factorA,
                         factorB, intData, longData, doubleData, keys, values)
                 .libraryTask("aggregate", Cudf::groupAggregateLongs, groupSize, CudfAggregation.SUM.code(), keys, values, chunk, outKeys,
                         outResults, groups)
                 .task("collect", Kernels::collectGroups, context, params, groups, outKeys, outResults, MAX_GROUPS, groupKeys, groupResults)
-                .transferToHost(DataTransferMode.EVERY_EXECUTION, slots, groups, groupKeys, groupResults, tooLong)
+                .libraryTask("aggregateMin", Cudf::groupAggregateLongs, groupSizeMin, CudfAggregation.MIN.code(), keys, values, chunk, outKeysMin,
+                        outResultsMin, groupsMin)
+                .task("collectMin", Kernels::collectGroups, context, params, groupsMin, outKeysMin, outResultsMin, MAX_GROUPS, groupKeysMin,
+                        groupResultsMin)
+                .libraryTask("aggregateMax", Cudf::groupAggregateLongs, groupSizeMax, CudfAggregation.MAX.code(), keys, values, chunk, outKeysMax,
+                        outResultsMax, groupsMax)
+                .task("collectMax", Kernels::collectGroups, context, params, groupsMax, outKeysMax, outResultsMax, MAX_GROUPS, groupKeysMax,
+                        groupResultsMax)
+                .transferToHost(DataTransferMode.EVERY_EXECUTION, slots, groups, groupKeys, groupResults, tooLong, groupsMin, groupKeysMin,
+                        groupResultsMin, groupsMax, groupKeysMax, groupResultsMax)
                 .transferToHost(DataTransferMode.UNDER_DEMAND, longData);
 
         GridScheduler grids = new GridScheduler();
@@ -216,6 +245,8 @@ public final class DeviceTable implements AutoCloseable {
         grids.addWorkerGrid("table.reduce", grid(Kernels.SLOTS, Kernels.SLOTS));
         grids.addWorkerGrid("table.evaluate", grid(chunk, Kernels.GROUP));
         grids.addWorkerGrid("table.collect", grid(MAX_GROUPS, Kernels.GROUP));
+        grids.addWorkerGrid("table.collectMin", grid(MAX_GROUPS, Kernels.GROUP));
+        grids.addWorkerGrid("table.collectMax", grid(MAX_GROUPS, Kernels.GROUP));
         this.plan = new TornadoExecutionPlan(graph.snapshot()).withGridScheduler(grids);
     }
 
@@ -237,6 +268,25 @@ public final class DeviceTable implements AutoCloseable {
      */
     public synchronized Result aggregate(int[] predicates, double[] constants, long[] bits, int[] keyColumns, int[] factorColumns, double[] a,
             double[] b) {
+        return aggregate(predicates, constants, bits, keyColumns, factorColumns, a, b, new int[factorColumns.length / Kernels.FACTORS]);
+    }
+
+    /**
+     * As {@link #aggregate(int[], double[], long[], int[], int[], double[], double[])}, each value
+     * aggregated by its operation in {@code valueOps} ({@link Kernels#OP_SUM}, {@code OP_MIN} or {@code
+     * OP_MAX}); the count is a sum.
+     */
+    public synchronized Result aggregate(int[] predicates, double[] constants, long[] bits, int[] keyColumns, int[] factorColumns, double[] a,
+            double[] b, int[] valueOps) {
+        return aggregate(predicates, constants, bits, keyColumns, factorColumns, a, b, valueOps, null, null);
+    }
+
+    /**
+     * As above, with a range per group key that every value of a numeric key passing the predicates
+     * lies in ({@code Long.MIN_VALUE} for none): a key of small span runs on the dense path.
+     */
+    public synchronized Result aggregate(int[] predicates, double[] constants, long[] bits, int[] keyColumns, int[] factorColumns, double[] a,
+            double[] b, int[] valueOps, long[] keyLow, long[] keyHigh) {
         int nPred = constants.length;
         int nValues = factorColumns.length / Kernels.FACTORS;
         int[] keysUsed = Arrays.stream(keyColumns).filter(k -> k >= 0).toArray();
@@ -253,6 +303,11 @@ public final class DeviceTable implements AutoCloseable {
         }
         // The values, then one more: a count of each group's rows.
         int all = nValues + 1;
+        ops = java.util.Arrays.copyOf(valueOps, all);
+        ops[nValues] = Kernels.OP_SUM;
+        for (int v = 0; v < all; v++) {
+            valueOp.set(v, ops[v]);
+        }
         for (int i = 0; i < factorColumns.length; i++) {
             factorCol.set(i, factorColumns[i]);
             factorA.set(i, a[i]);
@@ -284,27 +339,45 @@ public final class DeviceTable implements AutoCloseable {
         path.setLength(0);
         rowsHolder[0] = 0;
 
-        int groupsDense = 1;
+        long groupsDense = 1;
         boolean dense = true;
-        for (int k : keysUsed) {
+        long[] sizes = new long[keysUsed.length];
+        long[] lows = new long[keysUsed.length];
+        for (int j = 0; j < keysUsed.length && dense; j++) {
+            int k = keysUsed[j];
             int s = stringOf[k];
-            if (s < 0 || dictSize.get(s) > Kernels.DICT) {
+            if (s >= 0 && dictSize.get(s) <= Kernels.DICT) {
+                sizes[j] = Math.max(1, dictSize.get(s));
+            } else if (s < 0 && keyLow != null && keyLow[j] != Long.MIN_VALUE && keyHigh[j] >= keyLow[j]
+                    && keyHigh[j] - keyLow[j] < Kernels.SLOTS) {
+                sizes[j] = keyHigh[j] - keyLow[j] + 1;
+                lows[j] = keyLow[j];
+            } else {
                 dense = false;
-                break;
             }
-            groupsDense *= Math.max(1, dictSize.get(s));
+            groupsDense *= sizes[j];
         }
         dense = dense && groupsDense * all <= Kernels.SLOTS;
-        return dense ? runDense(keysUsed, groupsDense, nValues) : runHashed(keyColumns, nValues);
+        if (dense) {
+            Result result = runDense(keysUsed, sizes, lows, (int) groupsDense, nValues);
+            if (result != null) {
+                return result;
+            }
+        }
+        return runHashed(keyColumns, nValues);
     }
 
-    private Result runDense(int[] keysUsed, int groupsDense, int nValues) {
+    /** The dense path; null when a numeric key fell outside its range, for the hashed path to answer. */
+    private Result runDense(int[] keysUsed, long[] sizes, long[] lows, int groupsDense, int nValues) {
         int all = nValues + 1;
-        int mult = 1;
+        long mult = 1;
         for (int k = keysUsed.length - 1; k >= 0; k--) {
-            keyString.set(k, stringOf[keysUsed[k]]);
-            keyMult.set(k, mult);
-            mult *= dictSize.get(stringOf[keysUsed[k]]);
+            int s = stringOf[keysUsed[k]];
+            keyString.set(k, s >= 0 ? s : -(keysUsed[k] + 1));
+            keyInfo.set(3 * k, mult);
+            keyInfo.set(3 * k + 1, lows[k]);
+            keyInfo.set(3 * k + 2, sizes[k]);
+            mult *= sizes[k];
         }
         params.set(Kernels.P_KEYS, keysUsed.length);
         params.set(Kernels.P_MODE, Kernels.DENSE);
@@ -312,7 +385,12 @@ public final class DeviceTable implements AutoCloseable {
         groupSize[0] = 0;
         groupSize[1] = 1;
         groupSize[2] = 1;
+        groupSizeMin[0] = 0;
+        groupSizeMax[0] = 0;
         plan.execute();
+        if (slots.get(Kernels.SLOTS) != 0) {
+            return null;
+        }
 
         List<Integer> live = new ArrayList<>();
         for (int g = 0; g < groupsDense; g++) {
@@ -327,8 +405,8 @@ public final class DeviceTable implements AutoCloseable {
             int g = live.get(j);
             for (int k = 0; k < keysUsed.length; k++) {
                 int s = stringOf[keysUsed[k]];
-                int code = (g / keyMult.get(k)) % dictSize.get(s);
-                keys[k][j] = dict.get(s * Kernels.DICT + code);
+                long code = (g / keyInfo.get(3 * k)) % sizes[k];
+                keys[k][j] = s >= 0 ? dict.get(s * Kernels.DICT + (int) code) : lows[k] + code;
             }
             for (int v = 0; v < all; v++) {
                 sums[v][j] = slots.get(g * all + v);
@@ -350,9 +428,17 @@ public final class DeviceTable implements AutoCloseable {
             int chunkRows = (int) Math.min(chunk, rows - offset);
             params.set(Kernels.P_OFFSET, (int) offset);
             params.set(Kernels.P_CHUNK_ROWS, chunkRows);
+            boolean anyMin = java.util.Arrays.stream(ops).anyMatch(op -> op == Kernels.OP_MIN);
+            boolean anyMax = java.util.Arrays.stream(ops).anyMatch(op -> op == Kernels.OP_MAX);
             groupSize[0] = chunkRows;
             groupSize[1] = nKeys;
             groupSize[2] = all;
+            groupSizeMin[0] = anyMin ? chunkRows : 0;
+            groupSizeMin[1] = nKeys;
+            groupSizeMin[2] = all;
+            groupSizeMax[0] = anyMax ? chunkRows : 0;
+            groupSizeMax[1] = nKeys;
+            groupSizeMax[2] = all;
             plan.execute();
             params.set(Kernels.P_ENCODE, 0);
             int n = groups.get(0);
@@ -367,11 +453,15 @@ public final class DeviceTable implements AutoCloseable {
                 for (int k = 0; k < nKeys; k++) {
                     key.add(groupKeys.get(k * MAX_GROUPS + g));
                 }
-                double[] sums = merged.computeIfAbsent(key, x -> new double[all]);
+                double[] sums = merged.computeIfAbsent(key, x -> initial(all));
                 for (int v = 0; v < all; v++) {
-                    sums[v] += groupResults.get(v * MAX_GROUPS + g);
+                    if (ops[v] == Kernels.OP_SUM) {
+                        sums[v] += groupResults.get(v * MAX_GROUPS + g);
+                    }
                 }
             }
+            mergeExtreme(merged, groupsMin, groupKeysMin, groupResultsMin, Kernels.OP_MIN, nKeys, all);
+            mergeExtreme(merged, groupsMax, groupKeysMax, groupResultsMax, Kernels.OP_MAX, nKeys, all);
         }
         long[][] keys = new long[nKeys][merged.size()];
         double[][] sums = new double[all][merged.size()];
@@ -388,6 +478,39 @@ public final class DeviceTable implements AutoCloseable {
         return new Result(merged.size(), keys, sums);
     }
 
+    /** A group's aggregates before any row: each value's operation's empty value. */
+    private double[] initial(int all) {
+        double[] values = new double[all];
+        for (int v = 0; v < all; v++) {
+            values[v] = Kernels.initial(ops[v]);
+        }
+        return values;
+    }
+
+    /** One chunk's min or max group-by folded into the merged groups, for the values of that operation. */
+    private void mergeExtreme(Map<List<Long>, double[]> merged, IntArray groupCount, LongArray keys, DoubleArray results, int op, int nKeys,
+            int all) {
+        int n = groupCount.get(0);
+        if (n > MAX_GROUPS) {
+            throw new IllegalStateException(n + " groups in a chunk, beyond " + MAX_GROUPS);
+        }
+        for (int g = 0; g < n; g++) {
+            if (keys.get(g) == Kernels.SENTINEL) {
+                continue;
+            }
+            List<Long> key = new ArrayList<>(nKeys);
+            for (int k = 0; k < nKeys; k++) {
+                key.add(keys.get(k * MAX_GROUPS + g));
+            }
+            double[] values = merged.computeIfAbsent(key, x -> initial(all));
+            for (int v = 0; v < all; v++) {
+                if (ops[v] == op) {
+                    values[v] = Kernels.combine(op, values[v], results.get(v * MAX_GROUPS + g));
+                }
+            }
+        }
+    }
+
     /** Reads the files, packs the strings, and builds each string column's dictionary on the host. */
     private void load() {
         params.set(Kernels.P_ROWS, (int) rows);
@@ -402,6 +525,12 @@ public final class DeviceTable implements AutoCloseable {
         groupSize[0] = 0;
         groupSize[1] = 1;
         groupSize[2] = 1;
+        groupSizeMin[0] = 0;
+        groupSizeMin[1] = 1;
+        groupSizeMin[2] = 1;
+        groupSizeMax[0] = 0;
+        groupSizeMax[1] = 1;
+        groupSizeMax[2] = 1;
         path.setLength(0);
         path.append(String.join("\n", files));
         rowsHolder[0] = rows;

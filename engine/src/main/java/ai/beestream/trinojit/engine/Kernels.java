@@ -53,6 +53,35 @@ final class Kernels {
     /** Set in an operator: the bound is another column of the row, its index in the bound's bits. */
     static final int COLUMN = 16;
 
+    // aggregations of a value
+    static final int OP_SUM = 0;
+    static final int OP_MIN = 1;
+    static final int OP_MAX = 2;
+
+    /** An aggregation's empty value: 0 for a sum, the largest double for a min, the smallest for a max. */
+    static double initial(int op) {
+        double x = 0.0;
+        if (op == OP_MIN) {
+            x = Double.MAX_VALUE;
+        } else if (op == OP_MAX) {
+            x = -Double.MAX_VALUE;
+        }
+        return x;
+    }
+
+    /** Two partial aggregates of one value combined. */
+    static double combine(int op, double a, double b) {
+        double r;
+        if (op == OP_MIN) {
+            r = a < b ? a : b;
+        } else if (op == OP_MAX) {
+            r = a > b ? a : b;
+        } else {
+            r = a + b;
+        }
+        return r;
+    }
+
     // modes
     static final int DENSE = 1;
     static final int HASHED = 2;
@@ -282,14 +311,18 @@ final class Kernels {
      * its threads' accumulators into one partial per slot.
      */
     static void dense(KernelContext context, IntArray params, IntArray colKind, IntArray colSlot, ByteArray lengths, IntArray pred, DoubleArray predConst,
-            LongArray predBits, IntArray keyString, IntArray keyMult, IntArray factorCol, DoubleArray factorA, DoubleArray factorB, IntArray ints,
-            LongArray longs, DoubleArray doubles, IntArray codes, DoubleArray partials) {
+            LongArray predBits, IntArray keyString, LongArray keyInfo, IntArray factorCol, DoubleArray factorA, DoubleArray factorB, IntArray ints,
+            LongArray longs, DoubleArray doubles, IntArray codes, DoubleArray partials, IntArray valueOp) {
         double[] acc = context.allocateDoubleLocalArray(DENSE_THREADS * SLOTS);
         int t = context.localIdx;
         int mode = params.get(P_MODE);
         int base = t * SLOTS;
+        int all = params.get(P_VALUES);
+        if (all < 1) {
+            all = 1;
+        }
         for (int s = 0; s < SLOTS; s++) {
-            acc[base + s] = 0.0;
+            acc[base + s] = initial(valueOp.get(s % all));
         }
         if (mode == DENSE) {
             int rows = params.get(P_ROWS);
@@ -299,36 +332,73 @@ final class Kernels {
             int total = DENSE_BLOCKS * DENSE_THREADS;
             for (int i = context.globalIdx; i < rows; i += total) {
                 if (passes(i, cap, params.get(P_PREDS), colKind, colSlot, lengths, pred, predConst, predBits, ints, longs, doubles) == 1) {
+                    // A key's code: its dictionary code (a string), or its value less the range's low (a number).
                     int group = 0;
+                    int inRange = 1;
                     for (int k = 0; k < nKeys; k++) {
-                        group = group + codes.get(keyString.get(k) * cap + i) * keyMult.get(k);
+                        int ks = keyString.get(k);
+                        long code;
+                        if (ks >= 0) {
+                            code = codes.get(ks * cap + i);
+                        } else {
+                            int c = -ks - 1;
+                            int at = colSlot.get(c) * cap + i;
+                            long x;
+                            if (colKind.get(c) == INT) {
+                                x = ints.get(at);
+                            } else {
+                                x = longs.get(at);
+                            }
+                            code = x - keyInfo.get(3 * k + 1);
+                            if (code < 0 || code >= keyInfo.get(3 * k + 2)) {
+                                inRange = 0;
+                                code = 0;
+                            }
+                        }
+                        group = group + (int) code * (int) keyInfo.get(3 * k);
+                    }
+                    if (inRange == 0) {
+                        // Outside the range planning gave: the host answers on the hashed path instead.
+                        partials.set(DENSE_BLOCKS * SLOTS, 1.0);
+                        nValues = 0;
                     }
                     int slot = base + group * nValues;
                     for (int v = 0; v < nValues; v++) {
-                        acc[slot + v] = acc[slot + v] + value(v, i, cap, colKind, colSlot, factorCol, factorA, factorB, ints, longs, doubles);
+                        acc[slot + v] = combine(valueOp.get(v), acc[slot + v],
+                                value(v, i, cap, colKind, colSlot, factorCol, factorA, factorB, ints, longs, doubles));
                     }
                 }
             }
         }
         context.localBarrier();
         if (t < SLOTS && mode == DENSE) {
-            double sum = 0.0;
+            int op = valueOp.get(t % all);
+            double sum = initial(op);
             for (int j = 0; j < DENSE_THREADS; j++) {
-                sum = sum + acc[j * SLOTS + t];
+                sum = combine(op, sum, acc[j * SLOTS + t]);
             }
             partials.set(context.groupIdx * SLOTS + t, sum);
         }
     }
 
     /** The dense path's last step: each slot summed over the blocks. */
-    static void reduceSlots(KernelContext context, IntArray params, DoubleArray partials, DoubleArray slots) {
+    static void reduceSlots(KernelContext context, IntArray params, DoubleArray partials, DoubleArray slots, IntArray valueOp) {
         int t = context.globalIdx;
         if (t < SLOTS && params.get(P_MODE) == DENSE) {
-            double sum = 0.0;
+            int all = params.get(P_VALUES);
+            if (all < 1) {
+                all = 1;
+            }
+            int op = valueOp.get(t % all);
+            double sum = initial(op);
             for (int b = 0; b < DENSE_BLOCKS; b++) {
-                sum = sum + partials.get(b * SLOTS + t);
+                sum = combine(op, sum, partials.get(b * SLOTS + t));
             }
             slots.set(t, sum);
+            if (t == 0) {
+                slots.set(SLOTS, partials.get(DENSE_BLOCKS * SLOTS));
+                partials.set(DENSE_BLOCKS * SLOTS, 0.0);
+            }
         }
     }
 

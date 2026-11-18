@@ -26,6 +26,11 @@ final class JitPageSource implements ConnectorPageSource {
     private static final int ONE = -1;
     private static final int NONE = -2;
 
+    // a value's aggregation, as the engine's Kernels numbers them
+    private static final int OP_SUM = 0;
+    private static final int OP_MIN = 1;
+    private static final int OP_MAX = 2;
+
     private final Page page;
     private final long readNanos;
     private boolean finished;
@@ -70,7 +75,10 @@ final class JitPageSource implements ConnectorPageSource {
         List<Double> a = new ArrayList<>();
         List<Double> b = new ArrayList<>();
         Map<String, Integer> valueOf = new LinkedHashMap<>();
-        java.util.function.Function<JitColumnHandle, Integer> value = arg -> valueOf.computeIfAbsent(arg == null ? "*" : arg.name(), n -> {
+        List<Integer> ops = new ArrayList<>();
+        java.util.function.BiFunction<JitColumnHandle, Integer, Integer> value = (arg, op) -> valueOf.computeIfAbsent(
+                (arg == null ? "*" : arg.name()) + "#" + op, n -> {
+            ops.add(op);
             int slots = 0;
             if (arg == null) {
                 factorCols.add(ONE);
@@ -98,11 +106,16 @@ final class JitPageSource implements ConnectorPageSource {
             }
             return valueOf.size();
         });
-        int count = value.apply(null);
+        int count = value.apply(null, OP_SUM);
         int[] sumOf = new int[aggregation.aggregates().size()];
         for (int i = 0; i < sumOf.length; i++) {
             JitColumnHandle agg = aggregation.aggregates().get(i);
-            sumOf[i] = agg.function().equals("count") ? count : value.apply(agg.argument().orElseThrow());
+            int op = switch (agg.function()) {
+                case "min" -> OP_MIN;
+                case "max" -> OP_MAX;
+                default -> OP_SUM;
+            };
+            sumOf[i] = agg.function().equals("count") ? count : value.apply(agg.argument().orElseThrow(), op);
         }
 
         Map<String, Object> request = new HashMap<>();
@@ -119,6 +132,19 @@ final class JitPageSource implements ConnectorPageSource {
         request.put("factors", factorCols.stream().mapToInt(Integer::intValue).toArray());
         request.put("a", a.stream().mapToDouble(Double::doubleValue).toArray());
         request.put("b", b.stream().mapToDouble(Double::doubleValue).toArray());
+        request.put("ops", ops.stream().mapToInt(Integer::intValue).toArray());
+        long[] keyLow = new long[keys.length];
+        long[] keyHigh = new long[keys.length];
+        java.util.Arrays.fill(keyLow, Long.MIN_VALUE);
+        for (int k = 0; k < aggregation.groupBy().size(); k++) {
+            long[] range = keyRange(aggregation.groupBy().get(k), table, snapshot);
+            if (range != null) {
+                keyLow[k] = range[0];
+                keyHigh[k] = range[1];
+            }
+        }
+        request.put("keyLow", keyLow);
+        request.put("keyHigh", keyHigh);
         Map<String, Object> reply = EngineBridge.engine().apply(request);
         int groups = (Integer) reply.get("groups");
         long[][] groupKeys = (long[][]) reply.get("keys");
@@ -170,6 +196,15 @@ final class JitPageSource implements ConnectorPageSource {
                             type.writeDouble(builder, sums[sumOf[agg]][g] / n);
                         }
                     }
+                    case "min", "max" -> {
+                        if (n == 0) {
+                            builder.appendNull();
+                        } else if (type instanceof io.trino.spi.type.DoubleType) {
+                            type.writeDouble(builder, sums[sumOf[agg]][g]);
+                        } else {
+                            type.writeLong(builder, (long) sums[sumOf[agg]][g]);
+                        }
+                    }
                     default -> throw new IllegalStateException(column.function());
                 }
             }
@@ -177,6 +212,64 @@ final class JitPageSource implements ConnectorPageSource {
         }
         this.page = new Page(positions, blocks.toArray(new Block[0]));
         this.readNanos = System.nanoTime() - t0;
+    }
+
+    /**
+     * The values a numeric group key can take among the rows that pass: its range in the manifests,
+     * narrowed by each clause of the table's predicates on the key alone; null when unknown.
+     */
+    private static long[] keyRange(JitColumnHandle key, JitTableHandle table, IcebergTables.Snapshot snapshot) {
+        if (key.kind() != Handles.INT && key.kind() != Handles.LONG) {
+            return null;
+        }
+        double[] manifest = snapshot.range(key.name());
+        if (manifest == null) {
+            return null;
+        }
+        double low = manifest[0];
+        double high = manifest[1];
+        List<JitPredicate> predicates = table.predicates();
+        for (int p = 0; p < predicates.size(); ) {
+            int clause = predicates.get(p).clause();
+            boolean onKey = true;
+            double clauseLow = Double.POSITIVE_INFINITY;
+            double clauseHigh = Double.NEGATIVE_INFINITY;
+            int q = p;
+            while (q < predicates.size() && predicates.get(q).clause() == clause) {
+                int group = predicates.get(q).group();
+                double rangeLow = Double.NEGATIVE_INFINITY;
+                double rangeHigh = Double.POSITIVE_INFINITY;
+                for (; q < predicates.size() && predicates.get(q).group() == group; q++) {
+                    JitPredicate bound = predicates.get(q);
+                    if (!bound.column().equals(key.name()) || bound.isColumnComparison()) {
+                        onKey = false;
+                    }
+                    double k = bound.constant();
+                    switch (bound.op()) {
+                        case JitMetadata.EQ -> {
+                            rangeLow = Math.max(rangeLow, k);
+                            rangeHigh = Math.min(rangeHigh, k);
+                        }
+                        case JitMetadata.GT -> rangeLow = Math.max(rangeLow, Math.floor(k) + 1);
+                        case JitMetadata.GE -> rangeLow = Math.max(rangeLow, Math.ceil(k));
+                        case JitMetadata.LT -> rangeHigh = Math.min(rangeHigh, Math.ceil(k) - 1);
+                        case JitMetadata.LE -> rangeHigh = Math.min(rangeHigh, Math.floor(k));
+                        default -> onKey = false;
+                    }
+                }
+                clauseLow = Math.min(clauseLow, rangeLow);
+                clauseHigh = Math.max(clauseHigh, rangeHigh);
+            }
+            if (onKey) {
+                low = Math.max(low, clauseLow);
+                high = Math.min(high, clauseHigh);
+            }
+            p = q;
+        }
+        if (Double.isInfinite(low) || Double.isInfinite(high) || Math.abs(low) > (1L << 53) || Math.abs(high) > (1L << 53)) {
+            return null;
+        }
+        return new long[] {(long) low, (long) high};
     }
 
     static String unpack(long packed) {

@@ -14,7 +14,11 @@ over four planner operations:
   `LIKE 'DELIVER%'`).
 - **`applyProjection`** for products of affine factors of DOUBLE columns, such as
   `extendedprice * (1 - discount) * (1 + tax)`.
-- **`applyAggregation`** for `sum`, `avg` and `count`, grouped by up to four columns.
+- **`applyAggregation`** for `sum`, `avg`, `count`, `min` and `max` (of numbers and dates; of a
+  bigint when its manifest range is within 2^53), grouped by up to four columns. Groups of few
+  values -- strings with small dictionaries, and numbers or dates whose range, from the manifests and
+  the query's own bounds, spans few values -- add up in per-thread accumulators on the device; other
+  groups go through cuDF's group-by.
 - **`applyJoin`** for inner joins on one equality of integer columns, when one side's keys are
   unique (checked once on the device) and Trino estimates at most 8M joined rows. The device filters
   both sides with their predicates, joins, and computes the projections Trino pushes onto the join:
@@ -50,6 +54,9 @@ digits.
 | SF10, orders SF10 | q12 | 0.047 s | 0.324 s | 6.9x |
 | SF30, orders SF30 | q12 | 0.089 s | 0.694 s | 7.8x |
 
+`min` and `max` (`bench/minmax.sql`, SF10): 4-9x, such as `linenumber, min(receiptdate),
+max(commitdate), avg(tax) GROUP BY linenumber` at 0.037 s against 0.218 s.
+
 q12 and q14 are best of 8. Between runs that alternate scales the warm times vary more (q12: SF10
 0.05-0.09 s, SF30 0.09-0.12 s), since the device holds one join at a time and reloads on a switch. Joins of other shapes, SF10 (`bench/join.sql`, all answers the same):
 `count(*)` and `sum` over the join 6-18x, raw columns of both tables under `ORDER BY ... LIMIT` 7x,
@@ -66,7 +73,7 @@ Filters beyond a single range, SF10 (`bench/predicates.sql`, best of 5):
 | `count(*), sum(quantity) WHERE shipdate < '1992-06-01' OR shipdate >= '1998-09-01'` | 0.020 s | 0.093 s | 4.7x |
 | `linestatus, count(*) WHERE orderkey BETWEEN 1e6 AND 2e6 OR orderkey > 59e6 GROUP BY linestatus` | 0.025 s | 0.101 s | 4.0x |
 
-Queries the device does not take run on the Iceberg connector: `min`/`max`, `LIKE` other than a
+Queries the device does not take run on the Iceberg connector: `LIKE` other than a
 prefix, `approx_distinct`, string group keys longer than 8 bytes, string columns of more than 2 GB,
 and tables with delete files (`bench/fallback.sql`, `bench/edge.sql`, `bench/del.sql`); and joins
 whose probe side (the table without unique keys) returns strings longer than 8 bytes. Most run at

@@ -788,6 +788,25 @@ final class JitMetadata implements InvocationHandler {
         });
     }
 
+    /**
+     * Whether every value of a column the device holds as a number is a double exactly: an int or
+     * a date always, a bigint when the manifests bound it within 2^53.
+     */
+    private static boolean exactAsDouble(JitColumnHandle column, IcebergTables.Snapshot snapshot) {
+        if (!column.fromTable()) {
+            return false;
+        }
+        Type type = column.type();
+        if (type instanceof IntegerType || type instanceof DateType) {
+            return true;
+        }
+        if (!(type instanceof BigintType)) {
+            return false;
+        }
+        double[] range = snapshot.range(column.name());
+        return range != null && Math.abs(range[0]) <= (1L << 53) && Math.abs(range[1]) <= (1L << 53);
+    }
+
     /** Join output rows above which the join stays with Trino: its outputs come back to the host. */
     static final long MAX_JOIN_ROWS = 8_000_000;
 
@@ -1139,7 +1158,8 @@ final class JitMetadata implements InvocationHandler {
                     return Optional.empty();
                 }
                 boolean value = c.type() instanceof DoubleType;
-                if (!value && !fn.equals("count")) {
+                boolean extreme = fn.equals("min") || fn.equals("max");
+                if (!value && !fn.equals("count") && !(extreme && exactAsDouble(c, snapshot))) {
                     return Optional.empty();
                 }
                 argument = Optional.of(c);
@@ -1147,6 +1167,7 @@ final class JitMetadata implements InvocationHandler {
             Type output = f.getOutputType();
             boolean ok = switch (fn) {
                 case "sum", "avg" -> argument.isPresent() && output instanceof DoubleType;
+                case "min", "max" -> argument.isPresent() && output.equals(argument.get().type());
                 case "count" -> output instanceof BigintType;
                 default -> false;
             };
