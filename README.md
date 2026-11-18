@@ -1,6 +1,6 @@
 # jitTrino
 
-**TPC-H q1, q3, q6, q12 and q14 run 6-17x faster than Trino's Iceberg connector on one RTX 4090, with the same answers, from plain SQL and no changes to Trino.**
+**TPC-H q1, q3, q6, q12 and q14 run 6-17x faster than Trino's Iceberg connector on one RTX 4090 (q3 at SF10; the others at SF10 and SF30), with the same answers, from plain SQL and no changes to Trino.**
 
 Trino's Iceberg connector, with filtered aggregations and joins answered on an NVIDIA GPU through
 [TornadoVM](https://github.com/beehive-lab/TornadoVM) and RAPIDS libcudf.
