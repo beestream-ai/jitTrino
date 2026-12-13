@@ -163,7 +163,7 @@ on port 8085 with a 24 GB heap, and two catalogs over one Iceberg warehouse in
 ```bash
 (cd engine && mvn -q package)         # the device engine: TornadoVM kernels and cuDF tasks
 (cd plugin && mvn -q package)         # the Trino connector
-DEVICE_MEMORY=20GB scripts/deploy.sh ~/jittrino-env/trino-server-484 ~/jittrino-env/warehouse
+scripts/deploy.sh ~/jittrino-env/trino-server-484 ~/jittrino-env/warehouse    # DEVICE_MEMORY=... to override
 ```
 
 `scripts/deploy.sh` installs the connector and restarts the server. It does the following:
@@ -175,8 +175,10 @@ DEVICE_MEMORY=20GB scripts/deploy.sh ~/jittrino-env/trino-server-484 ~/jittrino-
 - **`etc/jvm.config`:** appends TornadoVM's argument file and the GPU memory TornadoVM may use:
   ```
   @/path/to/tornadovm-8.1.0-jdk22plus-cuda/tornado-argfile
-  -Dtornado.device.memory=20GB
+  -Dtornado.device.memory=13GB
   ```
+  `DEVICE_MEMORY` defaults to the smaller of 20 GB and 55% of the heap (13 GB with the 24 GB heap above); see
+  Troubleshooting for why.
 - **`etc/catalog/jit.properties`:** the `iceberg` catalog's properties with `connector.name=jit`,
   plus `jit.warehouse`, the directory the device reads data files from.
 - **Restart:** restarts the server with `JAVA_HOME` set to JDK 25 and `LD_LIBRARY_PATH` holding
@@ -256,6 +258,11 @@ property, so use the `lib/` layout of step 5 there.
 - **`TornadoVM ... Recover option disabled` or `CUDA_ERROR_*` in a query error:** the GPU failed,
   for example out of memory. Restart the server, and lower `DEVICE_MEMORY` or use a smaller table.
   The device keeps one table resident at a time.
+- **`Cannot reserve N bytes of direct buffer memory` in a query error:** the engine keeps a host copy of the
+  tables it holds on the GPU, in JVM direct memory, which is capped at the heap size unless
+  `-XX:MaxDirectMemorySize` is set. Keep `DEVICE_MEMORY` well below that cap: `scripts/deploy.sh` defaults it to at
+  most 55% of the heap and warns above that. On an L40S with a 36 GB heap, 35 GB of device memory failed q12 at
+  SF30 after SF10 had run in the same server; 20 GB passed every query.
 - **`TORNADOVM_HOME` points at an old SDK:** SDKMAN's `current` follows the last install. Set
   `JITTRINO_TORNADOVM_HOME` to the versioned 8.1.0 directory.
 
