@@ -1235,6 +1235,35 @@ final class JitMetadata implements InvocationHandler {
         }
     }
 
+    /** The groups one device chunk holds: the engine's DeviceTable.MAX_GROUPS, which this class loader cannot see. */
+    static final int DEVICE_GROUPS = 1 << 16;
+
+    /**
+     * Whether a grouping fits the device: the product of the group keys' distinct-value estimates, from the
+     * table's statistics (Trino's Iceberg connector keeps NDV sketches), within half the groups a chunk holds.
+     * Half, because the estimates are sketches and a chunk's groups are not the table's; unknown estimates
+     * count as too many. Without this, TPC-H q04, q15, q17, q18, q20 and q22 (grouped by order, part,
+     * supplier or customer keys, up to 1.75M groups at SF10) failed with "N groups in a chunk, beyond 65536"
+     * instead of running on Trino's own operators.
+     */
+    private boolean fewGroups(ConnectorSession session, ConnectorTableHandle base, List<ColumnHandle> keys) {
+        io.trino.spi.statistics.TableStatistics stats = delegate.getTableStatistics(session, base);
+        double groups = 1;
+        for (ColumnHandle key : keys) {
+            io.trino.spi.statistics.ColumnStatistics column = stats.getColumnStatistics().get(key);
+            if (column == null || column.getDistinctValuesCount().isUnknown()) {
+                LOG.debug("Aggregation stays with Trino: no distinct-value estimate for %s", key);
+                return false;
+            }
+            groups *= Math.max(1, column.getDistinctValuesCount().getValue());
+        }
+        if (groups > DEVICE_GROUPS / 2) {
+            LOG.debug("Aggregation stays with Trino: about %.0f groups, beyond the device's %d", groups, DEVICE_GROUPS);
+            return false;
+        }
+        return true;
+    }
+
     private Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
             ConnectorSession session,
             ConnectorTableHandle handle,
@@ -1276,6 +1305,9 @@ final class JitMetadata implements InvocationHandler {
                 return Optional.empty();
             }
             groupBy.add(column);
+        }
+        if (!groupBy.isEmpty() && !fewGroups(session, base, groupingSets.get(0))) {
+            return Optional.empty();
         }
         List<JitColumnHandle> outputs = new ArrayList<>();
         List<ConnectorExpression> projections = new ArrayList<>();
